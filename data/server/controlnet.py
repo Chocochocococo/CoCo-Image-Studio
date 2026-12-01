@@ -354,6 +354,27 @@ def restore_units(recorded, find_lib, find_ref):
     return {"units": units[:3], "missing": missing}
 
 
+# ── 另存處理結果：參考圖視窗做好的姿勢圖、深度圖…存成一般的圖，之後直接當參考圖用（自己的姿勢庫）──
+def save_map(src_path, made, typ, prep, out_dir=None):
+    """前處理做好的圖（made）→ 輸出資料夾的當天資料夾 <參考圖檔名>_<種類>.png（同名的加 _2、_3…），回傳路徑。
+    中繼資料只記 cnmap（種類、前處理、參考圖）；不記 init：這不是參考圖的新版本，不該出現在精修的版本列"""
+    import time
+    from PIL import Image, PngImagePlugin
+    folder = Path(out_dir or (Path(C.OUTPUT_DIR) / time.strftime("%Y-%m-%d")))
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = Path(src_path).stem
+    out = folder / f"{stem}_{typ}.png"
+    n = 2
+    while out.exists():
+        out = folder / f"{stem}_{typ}_{n}.png"
+        n += 1
+    info = PngImagePlugin.PngInfo()
+    info.add_text("coco", json.dumps({"cnmap": {"type": typ, "prep": prep, "src": str(src_path)}}, ensure_ascii=False))
+    with Image.open(made) as im:
+        im.convert("RGB").save(out, "PNG", pnginfo=info)
+    return out
+
+
 # ── 從電腦選的參考圖：存一份在 cnrefs/（檔名是內容的雜湊，同一張只存一份）──
 UPLOAD_DIR = Path(C.DB_PATH).parent / "cnrefs"
 UPLOAD_MAX = 64 * 1024 * 1024

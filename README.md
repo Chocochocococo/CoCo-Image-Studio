@@ -45,17 +45,25 @@ Downloaded diffusers models are stored in `data\hf_cache\`, so they don't pile u
    > (source in `data\tools\launcher.cs`). It won't ask again.
 3. The first run asks which install you want; type 1 or 2:
    - **1 Full** (about 4 GB, needs an NVIDIA graphics card): every feature.
-   - **2 Light** (about 1 GB): the gallery, explore, compare, recombine, output, the library, and the prompts and tags on the generate panel. It can't generate images, and refine and training are preview only. Explore runs on the CPU.
+   - **2 Light** (about 1 GB): the library, explore, compare, recombine, output, the asset library, and the prompts and tags on the generate panel. It can't generate images, and refine and training are preview only. Explore runs on the CPU.
 
    If no NVIDIA graphics card is found, Light is recommended. It then asks whether to add a CoCo shortcut to the desktop and the Start menu (Y/N).
    After that it sets up its environment and installs the packages, then opens the Studio.
-4. From then on, it refreshes the gallery index first, then opens the Studio.
+4. From then on, it refreshes the library index first, then opens the Studio.
 
 > To generate after a light install: in "⚙ Settings → Other", press "Switch to full install", then close and reopen CoCo; it installs the rest automatically.
 
 > The first run downloads the official Python 3.11.9 (about 17 MB) into the `data` folder; any Python already on your computer isn't affected. Only without an internet connection does it use a Python 3.11–3.13 already on your computer.
 > You can also pin `CoCo Image Studio.exe` to the taskbar.
 > You can move or rename the whole CoCo folder without reinstalling. Recreate the shortcut afterwards: delete `data\venv\.coco-shortcut`, then open CoCo and it asks again.
+
+### Updating
+
+When a new version is out, CoCo shows a notice at the top right; clicking it opens the download page on GitHub. (CoCo asks GitHub for the version number when it opens and never sends your images or settings. To stop it, turn off "Check for a new version on start" in "⚙ Settings → Other".) To update:
+
+1. Close CoCo (close the black window).
+2. Download the new `CoCo-Image-Studio.zip` and extract it into the same folder, replacing all files. Your images, models, settings and the installed packages aren't in the archive, so they aren't overwritten.
+3. Open CoCo. On the first start it updates the packages it needs by itself.
 
 ### Uninstalling
 
@@ -70,7 +78,7 @@ Everything CoCo uses is in its own folder, so deleting the folder removes it com
 ## Settings live in the interface
 
 Generation parameters (model, LoRA, prompt, steps, CFG, sampler, VRAM) are on the generate panel;
-everything else (gallery folders, resource folders…) is in "⚙ Settings" at the top right.
+everything else (library folders, resource folders…) is in "⚙ Settings" at the top right.
 
 Changes are saved to `data\settings.json`; **`data\config.py` is never rewritten**.
 `config.py` holds the defaults. You can still edit it by hand; the two are merged.
@@ -188,14 +196,14 @@ it checks the installed versions and, if they don't match, reinstalls the tested
 **At startup it says it "cannot see your GPU"**
 The PyTorch version is right but it can't see the graphics card, so **reinstalling won't help**: the problem is the driver or the hardware.
 Update the NVIDIA driver first (CUDA 13 needs 580 or newer), then check that the card looks normal in Device Manager.
-In this state the gallery still works; only generation fails.
+In this state the library still works; only generation fails.
 
 **A LoRA doesn't apply**
 CoCo merges LoRAs into the model itself and supports regular LoRAs; LyCORIS LoHa and LoKr aren't supported yet.
 The generation log shows how many modules each LoRA was merged into. When it says a LoRA "matches no modules", the format usually isn't supported,
 or the LoRA doesn't fit the main model's architecture (for example an SDXL LoRA on Anima).
 
-**Gallery layouts**
+**Library layouts**
 
 "Layout → Arrangement" in the wall's title bar switches between three layouts:
 
@@ -263,12 +271,12 @@ You can also find these in CoCo: ⚙ Settings → About.
 ## License
 
 CoCo Image Studio is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE), plus an additional permission:
-**the program itself may not be used commercially; the images you generate with it may be used for anything.**
+**the program itself may not be used commercially. CoCo puts no limits of its own on the images you generate, but whether you can use them commercially depends on the licenses of the models and LoRAs you use.**
 Below is a short summary; the [LICENSE](LICENSE) text is what counts.
 
 **Allowed, no need to ask the author:**
 
-- Use images generated with CoCo for anything: commissions, sales, licensing and commercial work are all fine
+- Generated images: CoCo adds no restrictions of its own. Whether you can use them for commissions, sales or commercial work depends on the licenses of the models and LoRAs you use (some allow it, some are non-commercial only, some don't say clearly; check the model's page first)
 - Personal hobbies, learning, research, testing and private entertainment
 - Use by schools, charities, public-interest organisations and government bodies
 - Modifying the program, or sharing the original or a modified version: include the LICENSE text and the copyright notice on its first line (the `Required Notice:` line)
@@ -281,4 +289,4 @@ Below is a short summary; the [LICENSE](LICENSE) text is what counts.
 **Also:**
 
 - Third-party files and code bundled with the project (fonts, tokenizers, code copied from diffusers and so on) keep their own licenses; see [THIRD_PARTY_NOTICES.md](data/THIRD_PARTY_NOTICES.md) (in Traditional Chinese).
-- CoCo doesn't include any models for generation. Models you add yourself, and the images you generate with them, are also subject to each model's own license.
+- CoCo doesn't include any models for generation. The models and LoRAs you add have their own licenses, and the images you generate with them must follow those too.

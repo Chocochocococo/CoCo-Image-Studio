@@ -21,6 +21,8 @@ _WRITE_LOCK = threading.RLock()
 FIELDS = {
     # 圖庫
     "SCAN_DIRS": "paths",
+    # 也放進圖庫的 Eagle 檔案庫（唯讀）：[{"path": …\X.library, "folders": [Eagle 資料夾 id…]}]
+    "SCAN_EAGLE": "eaglelibs",
     "GALLERY_PORT": "int",
     "THUMB_WIDTH": "int",
     "PAGE_SIZE": "int",
@@ -29,6 +31,18 @@ FIELDS = {
     # 看大圖：「只送提示詞」時保留生成台的 LoRA、複製提示詞時連 <lora:…> 一起複製（預設都關；只有前端讀）
     "SEND_KEEP_LORAS": "bool",
     "COPY_WITH_LORAS": "bool",
+    # NSFW 圖片模糊顯示（server/nsfw.py、web/js/nsfw.js）：off 不模糊／restricted 只模糊限制級／sensitive 輕度以上；
+    # 不是 off 才在背景用打標籤模型判斷分級（預設 off）
+    "NSFW_BLUR": "str",
+    # 開啟 CoCo 時向 GitHub 查有沒有新版本（server/updates.py；預設開，關掉就不連線）
+    "UPDATE_CHECK": "bool",
+    # AI 助理連線（MCP，server/mcp.py）：開關（預設關），與每個分級的縮圖給不給 AI 看（預設只給一般級）
+    "MCP_ENABLED": "bool",
+    "MCP_ORGANIZE": "bool",          # 允許 AI 整理圖庫（server/mcporg.py，預設開）
+    "MCP_IMG_SFW": "bool",
+    "MCP_IMG_MILD": "bool",
+    "MCP_IMG_R18": "bool",
+    "MCP_IMG_UNRATED": "bool",
     # 生成
     "MODEL": "str",
     # 零件跟架構是綁死的（SDXL 吃 fp16fix、Anima 吃 Qwen 那組），
@@ -76,15 +90,24 @@ FIELDS = {
     "FLUX2_SHIFT": "float",
     "FLUX1_SHIFT": "float",
     "FLUX1S_SHIFT": "float",
+    "MOSS_SHIFT": "float",
     # 生成時自動加上模型的品質標籤與預設負面（server/presets.py）
     "QUALITY_PRESET": "bool",
     # 生成後自動修臉（像 ADetailer）：開關在生成鈕旁邊；修改幅度、要不要留沒修過的在 ⚙ 設定 → 生成
     "AUTO_FACE": "bool",
     "AUTO_FACE_KEEP": "bool",
     "AUTO_FACE_STRENGTH": "float",
+    # Hires fix（生成台的一格，SDXL）：開關、倍數、重繪幅度、重繪步數（0＝跟生成一樣）、放大模型的名字
+    "HIRES": "bool",
+    "HIRES_SCALE": "float",
+    "HIRES_STRENGTH": "float",
+    "HIRES_STEPS": "int",
+    "HIRES_UPSCALER": "str",
     # 模型自帶的 SDXL VAE 解碼時升 32 位元（出圖跟以前逐位元一樣，但多吃約 5 GB；預設關，用 bf16）
     "VAE_FP32": "bool",
     "FP8_WEIGHTS": "bool",
+    # MOSS-Image 使用較快的運算（預設開；關掉出圖跟官方的算法相同，同 seed 的圖細節會不同；不用重新載入模型）
+    "MOSS_FAST": "bool",
     # 用 CPU 產生亂數（跟 Forge／A1111 一樣，同一個 seed 構圖相同）；關掉是 CoCo 以前的（顯示卡）
     "RNG_CPU": "bool",
     # 加權後拉回整體強度（Forge 的 Emphasis：Original／No norm）、NGMS（0＝關）：只影響 SDXL／SD 1.5
@@ -107,6 +130,10 @@ FIELDS = {
     "EAGLE_SKIP_TAGS": "text",
     # 生成台的 ControlNet 參考圖（server/controlnet.py）
     "CONTROLNETS": "cnunits",
+    # 生成台的分區提示詞（server/regions.py）：方框與各自的提示詞、開關
+    "REGIONS": "regions",
+    "REGIONS_ON": "bool",
+    "REGIONS_COMPOSE": "str",
     # 模板
     "TEMPLATE": "text",
     "TPL_COUNT": "int",
@@ -122,9 +149,10 @@ RANGES = {
     "WIDTH": (256, 4096), "HEIGHT": (256, 4096),
     "STEPS": (1, 200), "CFG": (0.0, 30.0), "BATCH": (1, 100), "CLIP_SKIP": (1, 12), "ANIMA_SHIFT": (0.1, 20.0), "ZIMAGE_SHIFT": (0.1, 20.0),
     "KREA2_SHIFT": (0.1, 20.0), "QWEN21_SHIFT": (0.1, 20.0), "FLUX2_SHIFT": (0.1, 20.0), "FLUX1_SHIFT": (0.1, 20.0),
-    "FLUX1S_SHIFT": (0.1, 20.0),
+    "FLUX1S_SHIFT": (0.1, 20.0), "MOSS_SHIFT": (0.1, 20.0),
     "SEED": (-1, 2 ** 63 - 1),                 # 圖庫（SQLite）的整數存得下的最大值
     "AUTO_FACE_STRENGTH": (0.05, 1.0), "NGMS": (0.0, 15.0),
+    "HIRES_SCALE": (1.0, 4.0), "HIRES_STRENGTH": (0.05, 1.0), "HIRES_STEPS": (0, 200),
     "THUMB_WIDTH": (120, 1024), "PAGE_SIZE": (20, 500), "GALLERY_PORT": (1024, 65535),
 }
 MAX_JOBS = 1000               # 一次送出最多幾張（動態語法展開 × 張數 × 對照）
@@ -214,6 +242,21 @@ def as_refsources(v):
     return out[:50]
 
 
+def as_eaglelibs(v):
+    """圖庫的 Eagle 檔案庫：[{"path": …, "folders": [Eagle 資料夾 id…]}]（跟參考圖來源的 eagle 那種一樣，少了 kind）；
+    同一個檔案庫只留第一個"""
+    out, seen = [], set()
+    for s in v if isinstance(v, list) else []:
+        if not isinstance(s, dict) or not str(s.get("path") or "").strip():
+            continue
+        path = str(s["path"]).strip()
+        if path.lower() in seen:
+            continue
+        seen.add(path.lower())
+        out.append({"path": path, "folders": [str(x) for x in (s.get("folders") or []) if str(x).strip()][:500]})
+    return out[:20]
+
+
 def as_tagsets(v):
     """存回 Eagle 的標籤組合：[{"name": 名稱, "tags": [標籤…]}]；沒有標籤的不留"""
     out = []
@@ -257,6 +300,38 @@ def as_cnunits(v):
     return out[:3]
 
 
+REGIONS_MAX = 6         # 分區提示詞最多幾個方框（server/regions.py 照這個檢查；介面是 web/js/regionpanel.js 的 MAX）
+
+
+def region_box(raw):
+    """分區提示詞的方框 [x0, y0, x1, y1] → 夾在 0～1、左上在前的四個數字；不是四個數字回 None"""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        v = [float(x) for x in raw]
+    except (TypeError, ValueError):
+        return None
+    if any(x != x or x in (float("inf"), float("-inf")) for x in v):
+        return None
+    x0, y0, x1, y1 = (min(1.0, max(0.0, x)) for x in v)
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    return [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
+
+
+def as_regions(v):
+    """生成台的分區提示詞（server/regions.py）：[{box: [x0, y0, x1, y1]（0～1）, prompt}]，最多 REGIONS_MAX 個，壞掉的跳過；
+    提示詞可以是空的（還沒寫）"""
+    out = []
+    for it in v if isinstance(v, list) else []:
+        if not isinstance(it, dict):
+            continue
+        b = region_box(it.get("box"))
+        if b:
+            out.append({"box": b, "prompt": str(it.get("prompt") or "")[:5000]})
+    return out[:REGIONS_MAX]
+
+
 def pick(value, arch, fallback=""):
     """取出某個架構要用的覆寫"""
     return as_byarch(value).get(arch or "", fallback)
@@ -279,10 +354,14 @@ def _defaults():
             v = as_strmap(v)
         elif FIELDS[k] == "refsources":
             v = as_refsources(v)
+        elif FIELDS[k] == "eaglelibs":
+            v = as_eaglelibs(v)
         elif FIELDS[k] == "tagsets":
             v = as_tagsets(v)
         elif FIELDS[k] == "cnunits":
             v = as_cnunits(v)
+        elif FIELDS[k] == "regions":
+            v = as_regions(v)
         elif FIELDS[k] == "archparams":
             v = as_archparams(v)
         elif FIELDS[k] == "chipoff":
@@ -330,10 +409,14 @@ def load():
             cfg[k] = as_strmap(v)
         elif FIELDS[k] == "refsources":
             cfg[k] = as_refsources(v)
+        elif FIELDS[k] == "eaglelibs":
+            cfg[k] = as_eaglelibs(v)
         elif FIELDS[k] == "tagsets":
             cfg[k] = as_tagsets(v)
         elif FIELDS[k] == "cnunits":
             cfg[k] = as_cnunits(v)
+        elif FIELDS[k] == "regions":
+            cfg[k] = as_regions(v)
         elif FIELDS[k] == "archparams":
             cfg[k] = as_archparams(v)
         elif FIELDS[k] == "chipoff":
@@ -399,10 +482,14 @@ def save(data):
                     cur[k] = as_strmap(v)        # 整份取代：介面送的是改好的完整對照表
                 elif t == "refsources":
                     cur[k] = as_refsources(v)
+                elif t == "eaglelibs":
+                    cur[k] = as_eaglelibs(v)
                 elif t == "tagsets":
                     cur[k] = as_tagsets(v)
                 elif t == "cnunits":
                     cur[k] = as_cnunits(v)
+                elif t == "regions":
+                    cur[k] = as_regions(v)
                 elif t == "archparams":
                     cur[k] = as_archparams(v)
                 elif t == "chipoff":

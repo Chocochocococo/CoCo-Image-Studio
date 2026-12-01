@@ -13,16 +13,21 @@
   不走 stdin：Windows 上訓練行程有執行緒卡在讀管道時，載入 numpy 的 DLL 會跟著卡死。
 - 存到 LoRA 資料夾底下的 名稱/ 資料夾（使用者在 OneTrainer 也是這樣放），中間的 epoch 存成 名稱-e05，最後一個是 名稱。
 - 上次的設定記在 datasets.json 的 train（下次打開帶回來）。
+- **一次練好幾個資料集**（使用者要求）：設定的 datasets＝[{dir, repeats}]，每個資料集照自己的「每張重複次數」（02 打標的資料集設定）。
+  以前的設定（設定檔、訓練紀錄、暫停的訓練）只有 dataset＋repeats，讀的時候換成一個的清單（`clean`、`run_sets`）。
 - **Slider LoRA**（kind＝"slider"，core/slider_train.py）：中性、正向、反向、錨點四則提示詞，底圖預設照中性提示詞自動畫
   （`gen_req`，跟平常生圖一樣的設定），也可以選資料集；每 100 步存一次並試畫 −2、−1、+1、+2（768²）。設定的鍵都是 sl_ 開頭，
   跟一般 LoRA 的 rank、epoch 分開記。
 - **試畫**（`sample_jobs`）：開始前畫一次不掛 LoRA 的，之後每存一個 epoch 畫一次，訓練行程直接用掛著的 LoRA 畫。
-  取樣器、步數、CFG、CLIP skip、負面、品質標籤照平常生圖的設定（⚙ 設定），1024×1024、seed 固定；
-  提示詞一行一則（最多 4 則），空白就用資料集第一張圖的標籤。存到 輸出資料夾/training_samples/名稱/（以前的「訓練試畫」照舊認），
+  取樣器、步數、CFG、CLIP skip、負面、品質標籤照平常生圖的設定（⚙ 設定），seed 固定；尺寸預設 1024×1024，可以自己設
+  （sample_w、sample_h，範圍與 16 的倍數跟生成台一樣，refine.snap；Slider 的試畫照它的訓練尺寸 SLIDER_RES）；
+  提示詞一行一則（最多 4 則），空白就用資料集第一張圖的標籤；勾了「試畫加上觸發詞」（sample_trigger，預設勾）每則前面加上
+  資料集的觸發詞（已經寫了的不重複加，`with_trigger`）。存到 輸出資料夾/training_samples/名稱/（以前的「訓練試畫」照舊認），
   收到就加進圖庫、放進比較組（一則提示詞一組，`名稱 試畫`），挑哪個 epoch 最好可以直接用淘汰賽。
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -77,10 +82,13 @@ SLIDER_RES = 768
 SLIDER_SAFE_NEG = "nsfw, explicit"
 # Anima 只靠負面壓不住（同一次實測：不掛 LoRA 的底圖就已經很性感），要在提示詞加分級標籤 safe（Anima 官方的寫法）
 SLIDER_SAFE_POS = {"anima": "safe"}
-BOOLS = ("train_te", "flip", "shuffle_tags", "sample", "sl_quality", "sl_sfw", "keep_state")
+BOOLS = ("train_te", "flip", "shuffle_tags", "sample", "sample_trigger", "sl_quality", "sl_sfw", "keep_state")
 DEFAULT = {"preset": "200mb", **PRESETS["200mb"], "repeats": 4, "train_te": True, "flip": False, "shuffle_tags": False,
            "keep_state": False,
-           "keep_tags": 1, "seed": 42, "sample": True, "sample_prompts": "", "kind": "lora", **SLIDER_DEFAULT}
+           "keep_tags": 1, "seed": 42, "sample": True, "sample_prompts": "", "kind": "lora", **SLIDER_DEFAULT,
+           # 試畫加上資料集的觸發詞：觸發詞是叫出 LoRA 的關鍵字，沒加常常看不出效果（使用者 2026-11-02 選預設勾）
+           "sample_trigger": True,
+           "sample_w": 1024, "sample_h": 1024}
 # 估時間用（RTX 5080、1024、batch 1；2026-10-06 實測）：SDXL 連文字編碼器一起訓練、Anima 只訓練 DiT
 SEC_PER_STEP = {"sdxl": 1.27, "anima": 1.7}
 # 試畫一張（1024²、28 步、含存檔；RTX 5080 2026-10-06 實測）：Anima 跟平常生圖一樣慢
@@ -91,6 +99,7 @@ SEC_SLIDER = {"sdxl": {"step": 1.55, "base": 3.0, "sample": 3.9}, "anima": {"ste
 # Anima 未量測，照 SDXL 的比例先估
 SEC_PAIR_STEP = {"sdxl": 1.34, "anima": 1.65}
 MAX_SAMPLES = 4               # 試畫的提示詞最多幾則
+MAX_DATASETS = 20             # 一次最多幾個資料集
 SAMPLE_FOLDER = "training_samples"      # 輸出資料夾底下；固定英文、不跟著介面語言
 LEGACY_SAMPLE_FOLDER = "訓練試畫"       # 2026-10-14 以前的名稱：同名 LoRA 已經有試畫在那裡的照舊放（加練、接著練的跟之前的放一起）
 _LOCK = threading.RLock()
@@ -105,6 +114,16 @@ RUN = {}                       # 這次一般 LoRA 訓練的資料集與設定�
 def busy():
     """訓練中：生成、打標籤、寫描述先不要開工作行程（顯示卡放不下）"""
     return bool(STATE["running"])
+
+
+def datasets_in_use():
+    """訓練中用到的資料集資料夾（02 打標要把圖搬走前先看：訓練讀到一半檔案不見會失敗）。沒在訓練回空的"""
+    if not busy():
+        return []
+    with _LOCK:
+        dirs = [x.get("dir") for x in RUN.get("datasets") or [] if isinstance(x, dict)]
+        dirs.append((_PROC.get("run") or {}).get("dataset"))         # Slider 選了資料集當底圖
+    return [str(d) for d in dirs if d]
 
 
 def _log(msg, kind="info"):
@@ -161,12 +180,40 @@ def clean(data):
     for k in BOOLS:
         if k in (data or {}):
             out[k] = bool(data[k])
-    for k in ("name", "model", "dataset", "out_root"):
+    for k in ("name", "model", "out_root"):
         if (data or {}).get(k) is not None:
             out[k] = str(data[k]).strip()[:500]
+    if isinstance((data or {}).get("datasets"), list):
+        out["datasets"] = clean_sets(data["datasets"], out.get("repeats", DEFAULT["repeats"]))
+    elif str((data or {}).get("dataset") or "").strip():           # 以前的設定：一個資料集
+        out["datasets"] = clean_sets([{"dir": data["dataset"], "repeats": out.get("repeats")}], DEFAULT["repeats"])
     if (data or {}).get("sample_prompts") is not None:
         out["sample_prompts"] = str(data["sample_prompts"]).rstrip()[:4000]      # 介面是 4 格：前面空的格子要留著
+    for k in ("sample_w", "sample_h"):
+        if (data or {}).get(k) not in (None, ""):
+            from .refine import snap
+            try:
+                out[k] = snap(data[k])
+            except (TypeError, ValueError):
+                pass
     return out
+
+
+def clean_sets(sets, fallback):
+    """[{dir, repeats}]：同一個資料夾只留第一個、次數夾在範圍裡（沒給用 fallback），最多 MAX_DATASETS 個"""
+    typ, lo, hi = FIELDS["repeats"]
+    out, seen = [], set()
+    for x in sets:
+        d = str((x or {}).get("dir") or "").strip()[:500] if isinstance(x, dict) else ""
+        if not d or d.lower() in seen:
+            continue
+        seen.add(d.lower())
+        try:
+            r = typ(min(hi, max(lo, typ(x.get("repeats")))))
+        except (TypeError, ValueError):
+            r = int(fallback)
+        out.append({"dir": d, "repeats": r})
+    return out[:MAX_DATASETS]
 
 
 def safe_name(name):
@@ -283,13 +330,38 @@ def with_words(neutral, words):
 
 def sample_prompts(cfg):
     """試畫的提示詞（介面一格一則，存成一行一則，最多 MAX_SAMPLES 則，空的不畫）；沒開試畫是空的。
-    第一格空白用預設（Slider 是中性提示詞，LoRA 是資料集第一張圖的標籤）：介面上第一格的淡字就是它"""
+    第一格空白用預設（Slider 是中性提示詞，LoRA 是資料集第一張圖的標籤）：介面上第一格的淡字就是它。
+    一般 LoRA 勾了 sample_trigger：每則前面加上資料集的觸發詞（好幾個資料集全部加）"""
     if not cfg.get("sample"):
         return []
-    lines = [ln.strip() for ln in str(cfg.get("sample_prompts") or "").splitlines()][:MAX_SAMPLES] or [""]
+    # # 註解跟生成時一樣拿掉（prompts.strip_comments）：整格只有註解的當作空格
+    from .prompts import strip_comments
+    lines = [strip_comments(ln).strip() for ln in str(cfg.get("sample_prompts") or "").splitlines()][:MAX_SAMPLES] or [""]
     if not lines[0]:
-        lines[0] = slider_prompt(cfg) if cfg.get("kind") == "slider" else default_prompt(cfg.get("dataset"))
-    return [ln for ln in lines if ln]
+        lines[0] = slider_prompt(cfg) if cfg.get("kind") == "slider" else default_prompt(first_set(cfg))
+    lines = [ln for ln in lines if ln]
+    if cfg.get("sample_trigger") and cfg.get("kind") != "slider":
+        words = trigger_words(cfg.get("datasets") or [])
+        lines = [with_trigger(ln, words) for ln in lines]
+    return lines
+
+
+def trigger_words(sets):
+    """資料集的觸發詞：好幾個資料集照順序、不分大小寫去重（LoRA 的說明檔、試畫的提示詞都用它）"""
+    from . import dataset
+    words = []
+    for x in sets:
+        for w in dataset.get_trigger(x["dir"]).split(","):
+            if w.strip() and w.strip().lower() not in {v.lower() for v in words}:
+                words.append(w.strip())
+    return words
+
+
+def with_trigger(prompt, words):
+    """觸發詞放在提示詞最前面（打標時觸發詞也放最前面）；已經寫了的不重複加（(my_oc:1.2)、My_OC 都算寫了）"""
+    from . import presets
+    add = presets.missing(prompt, ", ".join(words))
+    return ", ".join([*add, prompt]) if add else prompt
 
 
 def slider_prompt(cfg):
@@ -297,6 +369,11 @@ def slider_prompt(cfg):
     if cfg.get("sl_mode") == "pairs":
         return str(cfg.get("sl_pair_prompt") or "").strip() or next((p["prompt"] for p in pairs_of(cfg)), "")
     return (neutrals(cfg) or [""])[0]
+
+
+def first_set(cfg):
+    """第一個資料集的資料夾（試畫第一格空白時用它第一張圖的標籤）"""
+    return ((cfg.get("datasets") or [{}])[0]).get("dir") or ""
 
 
 def default_prompt(ds):
@@ -312,8 +389,8 @@ def slider_saves(steps):
     return sorted(set(range(SLIDER_EVERY, int(steps) + 1, SLIDER_EVERY)) | {int(steps)})
 
 
-def estimate(n_images, cfg):
-    """步數與大約幾分鐘（1024、batch 1；試畫的時間也算進去）"""
+def estimate(cfg):
+    """步數與大約幾分鐘（1024、batch 1；試畫的時間也算進去）。一般 LoRA 用 check 算好的 per_epoch（每個 epoch 看幾張，含重複）"""
     if cfg.get("kind") == "slider":
         arch = cfg.get("arch") if cfg.get("arch") in ARCHS else "sdxl"
         t = {**SEC_SLIDER[arch], **({"step": SEC_PAIR_STEP[arch]} if cfg.get("sl_mode") == "pairs" else {})}
@@ -322,11 +399,17 @@ def estimate(n_images, cfg):
         n_base = 0 if cfg.get("sl_dataset") or cfg.get("sl_mode") == "pairs" else int(cfg["sl_n_base"])
         return {"steps": steps, "samples": n_samples, "base": n_base,
                 "minutes": round((steps * t["step"] + n_base * t["base"] + n_samples * t["sample"]) / 60, 1)}
-    steps = n_images * int(cfg["repeats"]) * int(cfg["epochs"])
+    steps = int(cfg["per_epoch"]) * int(cfg["epochs"])
     n_samples = len(sample_prompts(cfg)) * (len(save_epochs(cfg)) + 1)
     arch = cfg.get("arch") if cfg.get("arch") in ARCHS else "sdxl"
-    return {"steps": steps, "samples": n_samples,
-            "minutes": round((steps * SEC_PER_STEP[arch] + n_samples * SEC_PER_SAMPLE[arch]) / 60, 1)}
+    per = SEC_PER_SAMPLE[arch] * sample_area(cfg)
+    return {"steps": steps, "samples": n_samples, "minutes": round((steps * SEC_PER_STEP[arch] + n_samples * per) / 60, 1)}
+
+
+def sample_area(cfg):
+    """試畫的像素是 1024² 的幾倍（試畫一張的時間照這個比例估）。2026-11-03 RTX 5080、SDXL 實測：1024² 一張 7～8 秒、
+    1024×1536 11 秒（含大圖分段解碼搬 UNet），約 1.47 倍，跟像素比例 1.5 差不多"""
+    return int(cfg.get("sample_w") or 1024) * int(cfg.get("sample_h") or 1024) / 1024 ** 2
 
 
 def preview(data):
@@ -334,8 +417,8 @@ def preview(data):
     c, err = check(data)
     if err:
         return {"error": err}
-    return {"ok": True, "n_images": c["n_images"], "out_dir": c["out_dir"], **estimate(c["n_images"], c),
-            "default_prompt": slider_prompt(c) if c["kind"] == "slider" else default_prompt(c["dataset"])}
+    return {"ok": True, "n_images": c["n_images"], "out_dir": c["out_dir"], **estimate(c),
+            "default_prompt": slider_prompt(c) if c["kind"] == "slider" else default_prompt(first_set(c))}
 
 
 def options():
@@ -348,9 +431,12 @@ def options():
     if not lst.get("model") or not any(m["path"] == lst["model"] for m in models):
         # 沒訓練過：用生圖正在用的模型（能訓練的話），不然清單第一個
         lst["model"] = cur if any(m["path"] == cur for m in models) else (models[0]["path"] if models else "")
-    reps = {e["path"]: e["repeats"] for e in dataset.library() if e.get("repeats")}
+    lib = dataset.library()
+    reps = {e["path"]: e["repeats"] for e in lib if e.get("repeats")}
+    counts = {e["path"]: e["n"] for e in lib if "n" in e}           # 每個資料集幾張（03 訓練每個資料集那一列寫的）
+    trig = {e["path"]: e["trigger"] for e in lib if e.get("trigger")}      # 「試畫加上觸發詞」旁邊寫會加哪些
     return {"last": lst, "presets": {"sdxl": PRESETS, "anima": ANIMA_PRESETS}, "models": models, "datasets": dataset.recent(),
-            "ds_repeats": reps, "saved": saved_configs(), "lora_root": lora_root(), "progress": progress_list(),
+            "ds_repeats": reps, "ds_counts": counts, "ds_triggers": trig, "saved": saved_configs(), "lora_root": lora_root(), "progress": progress_list(),
             "qwen_models": pairmaker.qwen_models(), "pairs_root": pairmaker.default_root(),
             "max_samples": MAX_SAMPLES, "max_neutral": MAX_NEUTRAL, "state": state()}
 
@@ -420,13 +506,21 @@ def check(data):
                 return None, tr("srv.tr.baseDirEmpty")
             c["sl_dataset"] = str(root)
     else:
-        root = dataset.root_of(c.get("dataset"))
-        if not root:
+        if not c.get("datasets"):
             return None, tr("srv.tr.needDataset")
-        n = len(dataset.list_images(root))
-        if not n:
-            return None, tr("srv.tr.datasetEmpty")
-        c["dataset"] = str(root)
+        sets, imgs, per_epoch = [], set(), 0
+        for x in c["datasets"]:
+            root = dataset.root_of(x["dir"])
+            if not root:
+                return None, tr("srv.tr.datasetGone", name=Path(x["dir"]).name or x["dir"])
+            got = dataset.list_images(root)
+            if not got:
+                return None, tr("srv.tr.datasetEmpty", name=root.name)
+            imgs |= {str(p).lower() for p in got}          # 子資料夾也選了：同一張只算一次（訓練行程把次數加起來）
+            per_epoch += len(got) * x["repeats"]
+            sets.append({"dir": str(root), "repeats": x["repeats"], "n": len(got)})
+        n = len(imgs)
+        c.update(datasets=sets, per_epoch=per_epoch)
     name = safe_name(c.get("name"))
     if not name:
         return None, tr("srv.tr.needName")
@@ -441,20 +535,23 @@ def sample_jobs(c):
     """試畫的工作（core/sdxl_train.py 的 make_sampler 交給生成引擎畫）：跟平常生圖一樣的設定與品質標籤"""
     if c.get("kind") == "slider":
         return [gen_req(c, pr, SLIDER_RES, quality=bool(c.get("sl_quality")), sfw=bool(c.get("sl_sfw"))) for pr in sample_prompts(c)]
-    return [gen_req(c, pr, 1024) for pr in sample_prompts(c)]
+    return [gen_req(c, pr, int(c.get("sample_w") or 1024), int(c.get("sample_h") or 1024)) for pr in sample_prompts(c)]
 
 
-def gen_req(c, pr, size, quality=None, sfw=False):
+def gen_req(c, pr, size, height=None, quality=None, sfw=False):
     """一則提示詞 → 生成引擎的請求（品質標籤、負面、取樣器、步數、CFG 跟平常生圖一樣）。
     quality：加不加這個模型的品質標籤與預設負面；None＝照生成台的開關（一般 LoRA 的試畫），True／False＝Slider 左欄的勾選
     （預設勾：中性提示詞本來就很短，沒加的話底圖又灰又糊，2026-10-06 實測）。
     sfw：負面加 SLIDER_SAFE_NEG、Anima 的提示詞加 SLIDER_SAFE_POS（Slider 左欄的「避開 NSFW」，預設勾）。
-    使用者已經寫了的標籤都不重複加"""
+    使用者已經寫了的標籤都不重複加。size 是寬（height 沒給就是正方形）"""
     from . import presets
     from .lorahash import model_hash
+    from .prompts import strip_comments
     from .state import VERSION
     cfg = SET.load()
-    negative = str(cfg.get("NEGATIVE") or "")
+    # # 註解生成前一律拿掉（跟 handler.plan_run 一樣）：試畫的提示詞與生成台的負面提示詞
+    pr = strip_comments(pr)
+    negative = strip_comments(str(cfg.get("NEGATIVE") or ""))
     arch = c.get("arch") or "sdxl"
     use = cfg.get("QUALITY_PRESET", True) if quality is None else quality
     preset = presets.resolve(c["model"], arch) if use else None
@@ -472,7 +569,7 @@ def gen_req(c, pr, size, quality=None, sfw=False):
         missing = presets.missing(full_n, SLIDER_SAFE_NEG)
         if missing:
             full_n = ", ".join([x for x in (full_n.strip(" ,"), ", ".join(missing)) if x])
-    return {"prompt": full_p, "negative": full_n, **pinfo, "width": size, "height": size,
+    return {"prompt": full_p, "negative": full_n, **pinfo, "width": size, "height": height or size,
             "steps": int(cfg.get("STEPS") or 28), "cfg": float(cfg.get("CFG") or 5.0), "seed": int(c["seed"]),
             "sampler": cfg.get("SAMPLER") or "Euler a", "schedule": cfg.get("SCHEDULE") or "Normal",
             "clip_skip": int(cfg.get("CLIP_SKIP") or 2), "rng": "cpu" if cfg.get("RNG_CPU", True) else "gpu",
@@ -521,9 +618,9 @@ def add_sample(m):
 
 def lora_run(c):
     """一般 LoRA 訓練行程的設定"""
-    keys = (("arch", "model", "dataset", "out_dir", "name", "rank", "alpha", "epochs", "repeats", "save_skip", "seed")
+    keys = (("arch", "model", "out_dir", "name", "rank", "alpha", "epochs", "save_skip", "seed")
             + (("vae", "te", "optimizer") if c["arch"] == "anima" else ("train_te", "flip", "shuffle_tags", "keep_tags")))
-    return {k: c[k] for k in keys}
+    return {**{k: c[k] for k in keys}, "datasets": [{"dir": x["dir"], "repeats": x["repeats"]} for x in c["datasets"]]}
 
 
 def slider_run(c):
@@ -554,6 +651,15 @@ def start(data, stop_worker):
         c, err = check(data)
         if err:
             return {"error": err}
+        old = previous_run(c)
+        if old and data.get("overwrite") is not True:   # 先問：介面跳確認視窗，確定了帶 overwrite: true 再送一次
+            return {"confirm": True, "name": c["name"], "n": sum(p.lower().endswith(".safetensors") for p in old["files"]),
+                    "progress": bool(old["progress"])}
+        if old:
+            try:
+                drop_previous(old)
+            except OSError as e:
+                return {"error": tr("srv.tr.oldRecycleFail", e=e)}
         remember({**data, "name": c["name"]})
         slider = c.get("kind") == "slider"
         run = slider_run(c) if slider else lora_run(c)
@@ -561,8 +667,8 @@ def start(data, stop_worker):
         run["keep_state"] = bool(c.get("keep_state"))
         RUN.clear()
         if not slider:
-            RUN.update(dataset=c["dataset"], name=c["name"], model=Path(c["model"]).name, arch=c["arch"],
-                       epochs=int(c["epochs"]), repeats=int(c["repeats"]), rank=int(c["rank"]),
+            RUN.update(datasets=[{"dir": x["dir"], "repeats": x["repeats"]} for x in c["datasets"]], name=c["name"],
+                       model=Path(c["model"]).name, arch=c["arch"], epochs=int(c["epochs"]), rank=int(c["rank"]),
                        cfg=clean({**data, "name": c["name"]}))
         STATE.update(loss=[], log=[], sets={})
         if slider and c.get("sl_mode") == "pairs":
@@ -573,8 +679,11 @@ def start(data, stop_worker):
                     g=c['sl_guidance'], pos=c['sl_positive'], neg=c['sl_negative'], n=len(neutrals(c))))
         else:
             opt = tr("srv.tr.optimizer", o=c['optimizer'].replace('prodigy', 'Prodigy').replace('adamw', 'AdamW')) if c["arch"] == "anima" else ""
-            _log(tr("srv.tr.startLora", name=c['name'], arch=ARCH_NAME[c['arch']], n=c['n_images'], repeats=c['repeats'], epochs=c['epochs'],
+            parts = i18n.join(tr("srv.tr.setPart", name=Path(x["dir"]).name, n=x["n"], repeats=x["repeats"]) for x in c["datasets"])
+            _log(tr("srv.tr.startLora", name=c['name'], arch=ARCH_NAME[c['arch']], sets=parts, epochs=c['epochs'],
                     rank=c['rank'], alpha=c['alpha']) + opt)
+        if old:
+            _log(tr("srv.tr.oldRecycled", name=c["name"]))
         _launch(run, c.get("kind", "lora"), c["n_images"], stop_worker)
     return {"ok": True}
 
@@ -714,6 +823,35 @@ def _keep_final(run, kind):
     _log(tr("srv.tr.renamed", old=dst.name, new=final.name))
 
 
+# 同一個名稱從頭重練（使用者要求，2026-11-04）：以前直接開始，新的檔蓋掉舊的（蓋掉就找不回來）、新舊存檔間隔不同時新舊混在一起，
+# 舊的進度也留在清單上、接著練會把新的檔改名。現在先問；確定了把舊的丟進資源回收筒（可以還原）再開始。
+# 繼續訓練（resume）不經過這裡，照舊改名接著存。
+
+def previous_run(c):
+    """這個名稱練過：LoRA 資料夾裡有它的檔（名稱.safetensors、名稱-e05、名稱-step300、Slider 的名稱-s0400，與旁邊的 .json）
+    或訓練進度 → {"files": [路徑], "progress": 進度資料夾或 ""}；都沒有回傳 None（.json 不算練過）"""
+    out = Path(c["out_dir"])
+    if not out.is_dir():
+        return None
+    name = str(c["name"]).lower()
+    files = sorted(str(p) for p in out.iterdir() if p.is_file() and p.suffix.lower() in (".safetensors", ".json")
+                   and (p.stem.lower() == name or p.stem.lower().startswith(name + "-")))
+    prog = out / PROGRESS_DIR
+    prog = str(prog) if prog.is_dir() else ""
+    if not prog and not any(p.lower().endswith(".safetensors") for p in files):
+        return None
+    return {"files": files, "progress": prog}
+
+
+def drop_previous(old):
+    """使用者確定重練：舊的檔與進度丟進資源回收筒、進度從清單拿掉"""
+    from .fileops import recycle
+    recycle(old["files"] + ([old["progress"]] if old["progress"] else []))
+    if old["progress"]:
+        key = os.path.normcase(os.path.abspath(old["progress"]))
+        _set_progress_index(lambda lst: [x for x in lst if os.path.normcase(os.path.abspath(x)) != key])
+
+
 def resume(data, stop_worker):
     """從進度接著練。more：多練幾個 epoch（Slider 是幾步）；練完的進度一定要多練"""
     with _LOCK:
@@ -807,14 +945,21 @@ def used_up():
         _log(tr("srv.tr.recycleFail", e=e), "warn")
 
 
+def run_sets():
+    """這次一般 LoRA 訓練的資料集 [{dir, repeats}]；以前存的進度（接續）記的是 dataset＋repeats"""
+    if RUN.get("datasets"):
+        return RUN["datasets"]
+    return [{"dir": RUN["dataset"], "repeats": RUN.get("repeats")}] if RUN.get("dataset") else []
+
+
 def write_sidecar(path):
     """一般 LoRA 存好一個檔：旁邊存一份說明檔（StabilityMatrix 的 .json 格式），觸發詞用資料集的——資源庫、生成台的 LoRA
-    就看得到觸發詞（使用者回報：練好的 LoRA 沒有記觸發詞）。資料集沒設觸發詞就不存；別處來的同名說明檔不蓋掉"""
-    if not RUN.get("dataset"):
+    就看得到觸發詞（使用者回報：練好的 LoRA 沒有記觸發詞）。好幾個資料集：每個的觸發詞都記（重複的只記一次）。
+    資料集都沒設觸發詞就不存；別處來的同名說明檔不蓋掉"""
+    if not run_sets():
         return
-    from . import dataset
     try:
-        words = [w.strip() for w in dataset.get_trigger(RUN["dataset"]).split(",") if w.strip()]
+        words = trigger_words(run_sets())
         if not words:
             return
         p = Path(path).with_suffix(".json")
@@ -831,20 +976,21 @@ def write_sidecar(path):
 
 
 def record_run():
-    """一般 LoRA 訓練完：寫進資料集的訓練紀錄（01 資料集的卡片、打標頁看得到）。按停止的也記（stopped）"""
+    """一般 LoRA 訓練完：寫進資料集的訓練紀錄（01 資料集的卡片、打標頁看得到；好幾個資料集每個都記）。按停止的也記（stopped）"""
     if not RUN or not STATE["saved"]:
         return
     from . import dataset
     last = STATE["saved"][-1]
-    try:
-        dataset.add_run(RUN["dataset"], {
-            "name": RUN["name"], "file": Path(last["path"]).name, "dir": str(Path(last["path"]).parent),
-            "model": RUN["model"], "arch": RUN["arch"], "date": time.strftime("%Y-%m-%d %H:%M"),
-            "epochs": RUN["epochs"], "repeats": RUN["repeats"], "rank": RUN["rank"], "steps": int(last.get("step") or 0),
-            **({"stopped": True} if "-step" in Path(last["path"]).stem else {}),
-            **({"cfg": RUN["cfg"]} if RUN.get("cfg") else {})})      # 02 打標的訓練紀錄按「用這組設定」再訓練一次
-    except Exception as e:                 # 紀錄寫不進去不影響訓練結果
-        _log(tr("srv.tr.recordFail", e=f"{type(e).__name__}: {e}"), "warn")
+    for x in run_sets():
+        try:
+            dataset.add_run(x["dir"], {
+                "name": RUN["name"], "file": Path(last["path"]).name, "dir": str(Path(last["path"]).parent),
+                "model": RUN["model"], "arch": RUN["arch"], "date": time.strftime("%Y-%m-%d %H:%M"),
+                "epochs": RUN["epochs"], "repeats": x["repeats"], "rank": RUN["rank"], "steps": int(last.get("step") or 0),
+                **({"stopped": True} if "-step" in Path(last["path"]).stem else {}),
+                **({"cfg": RUN["cfg"]} if RUN.get("cfg") else {})})      # 02 打標的訓練紀錄按「用這組設定」再訓練一次
+        except Exception as e:                 # 紀錄寫不進去不影響訓練結果
+            _log(tr("srv.tr.recordFail", e=f"{type(e).__name__}: {e}"), "warn")
     RUN.clear()
 
 

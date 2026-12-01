@@ -3,7 +3,8 @@
 embeddings.py —— Textual inversion（資源庫的 Embeddings）
 
 跟 A1111 一樣：提示詞裡寫 embedding 的檔名（例如 lazyhand）就套用，不分大小寫；
-也接受 ComfyUI 的寫法 embedding:lazyhand（可以帶副檔名）。
+也接受 ComfyUI 的寫法 embedding:lazyhand（可以帶副檔名）。資源庫顯示的觸發詞也算
+（使用者 2026-12-01；伺服器找出來，用 embedding_aliases 傳過來，見 with_aliases）。
 
 做法：
   - 載入時不用檔名當 token，用 cocoti0、cocoti1…（檔名可能剛好是詞彙表裡的字，
@@ -54,6 +55,19 @@ def expand(text, ti, full=True):
         tok, n = ti[m.group(1).lower()]
         return " ".join([tok] + [f"{tok}_{i}" for i in range(1, n)]) if full else tok
     return _pattern(list(ti)).sub(rep, text)
+
+
+def with_aliases(ti, aliases):
+    """aliases：{觸發詞: 檔名}，指到那個檔已經載入的 token，expand 就會連觸發詞一起換。
+    只用在這一次、不記在管線上：觸發詞改了或拿掉了，下一張就不算"""
+    if not ti or not aliases:
+        return ti
+    out = dict(ti)
+    for word, name in aliases.items():
+        hit = ti.get(str(name).lower())
+        if hit:
+            out.setdefault(str(word).lower(), hit)
+    return out
 
 
 def read(path):

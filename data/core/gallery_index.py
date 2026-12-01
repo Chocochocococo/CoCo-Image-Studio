@@ -63,9 +63,26 @@ CREATE TABLE IF NOT EXISTS images (
     extra     TEXT DEFAULT '{}',
     raw       TEXT DEFAULT '',
     rating    INTEGER DEFAULT 0,
-    indexed   REAL
+    indexed   REAL,
+    -- NSFW 分級（server/nsfw.py）：nsfw＝自動判斷（0 一般、1 輕度、2 限制、-1 讀不了；空的＝還沒判斷）、
+    -- nsfw_mt＝判斷時檔案的修改時間（檔案改過就重判）、nsfw_set＝使用者手動設的（空的＝照自動）。舊的資料庫由 migrate 補上
+    nsfw      INTEGER,
+    nsfw_mt   REAL,
+    nsfw_set  INTEGER
 );
 CREATE TABLE IF NOT EXISTS index_meta (k TEXT PRIMARY KEY, v TEXT);
+-- 從 Eagle 檔案庫來的圖（server/library.py 寫）：在 Eagle 的哪些資料夾（id 的 JSON 陣列）、Eagle 的標籤、來源網址。
+-- 有這一列的圖唯讀（圖庫的搬移、丟回收桶不做）；資料夾篩選照這裡，不照硬碟上的資料夾（那是 Eagle 自己的編號）
+CREATE TABLE IF NOT EXISTS eagle (
+    path    TEXT PRIMARY KEY,
+    lib     TEXT,
+    eid     TEXT,
+    folders TEXT DEFAULT '[]',
+    tags    TEXT DEFAULT '[]',
+    url     TEXT DEFAULT ''
+);
+-- 每個 Eagle 檔案庫的名字與資料夾名稱 {id: "上層 / 這層"}：篩選清單顯示用（檔案庫離線時也看得到名字）
+CREATE TABLE IF NOT EXISTS eagle_libs (lib TEXT PRIMARY KEY, name TEXT, folders TEXT DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS idx_folder ON images(folder);
 CREATE INDEX IF NOT EXISTS idx_model  ON images(model);
 CREATE INDEX IF NOT EXISTS idx_rating ON images(rating);
@@ -296,10 +313,23 @@ def read_meta(path: Path):
             # 用 Qwen 修圖（Qwen Image 2.1）：精修頁的版本列標「修圖」
             if c.get("edit"):
                 parsed.setdefault("extra", {})["edit"] = 1
+            # 精修的「手稿」存下來的那張（server/sketch.py）：版本列標「手稿」
+            if c.get("sketch"):
+                parsed.setdefault("extra", {})["sketch"] = 1
             # ControlNet：參考圖、模型、種類、強度（送到生成區時帶回參考圖；比較頁比得出差在哪）
             cn = c.get("controlnet")
             if isinstance(cn, list) and cn:
                 parsed.setdefault("extra", {})["controlnet"] = [u for u in cn if isinstance(u, dict)][:5]
+            # 分區提示詞（core/regions.py）：每個方框的位置與提示詞（看大圖列出來、送到生成台帶回方框）
+            rg = c.get("regions")
+            if isinstance(rg, list) and rg:
+                parsed.setdefault("extra", {})["regions"] = [
+                    {"box": r["box"], "prompt": str(r.get("prompt") or "")} for r in rg
+                    if isinstance(r, dict) and isinstance(r.get("box"), list) and len(r["box"]) == 4][:6]
+                # 構圖方式（混合、分開）；2026-11-17 短暫用過的 regions_apart 當成「分開」
+                mode = c.get("regions_compose") or ("apart" if c.get("regions_apart") else "")
+                if mode in ("blend", "apart"):
+                    parsed["extra"]["regions_compose"] = mode
             up = c.get("upscale")
             if isinstance(up, dict) and up.get("scale"):
                 parsed.setdefault("extra", {})["upscale"] = {"scale": up["scale"], "detail": bool(up.get("detail"))}
@@ -338,7 +368,20 @@ def open_db():
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    migrate(con)
     return con
+
+
+# 後來才加的欄位：CREATE TABLE IF NOT EXISTS 不會改已經有的表，舊的資料庫在這裡補上（伺服器啟動時的掃描會先開一次）
+ADDED_COLS = (("nsfw", "INTEGER"), ("nsfw_mt", "REAL"), ("nsfw_set", "INTEGER"))
+
+
+def migrate(con):
+    have = {r[1] for r in con.execute("PRAGMA table_info(images)")}
+    for name, typ in ADDED_COLS:
+        if name not in have:
+            con.execute(f"ALTER TABLE images ADD COLUMN {name} {typ}")
+    con.commit()
 
 
 UPSERT = """
@@ -394,7 +437,9 @@ def index_file(con, path, rating=0):
     return True
 
 
-def scan(con, roots):
+def scan(con, roots, extra_files=(), offline=()):
+    """roots 底下的圖做一次增量掃描。extra_files：roots 以外也要收的檔（Eagle 檔案庫裡選到的圖，server/library.py）；
+    offline：讀不到的 Eagle 檔案庫，跟離線的 root 一樣，裡面的圖這輪保留不刪"""
     cur = con.cursor()
     known = {r["path"]: (r["mtime"], r["filesize"], r["rating"], r["nometa"])
              for r in cur.execute(
@@ -416,6 +461,10 @@ def scan(con, roots):
             missing_roots.append(root)
             continue
         files += [p for p in root.rglob("*") if p.suffix.lower() in EXTS]
+    have = set(map(str, files))
+    files += [p for p in map(Path, extra_files)
+              if p.suffix.lower() in EXTS and str(p) not in have]        # Eagle 檔案庫也在某個 root 底下時只收一次
+    missing_roots += [Path(p) for p in offline]
 
     print("  " + i18n.tr("eng.gi.found", n=len(files)) + "\n")
 

@@ -26,7 +26,7 @@ MODE_FILE = ROOT / "install_mode.txt"
 FULL_ONLY = frozenset({
     "/api/gen/run", "/api/queue/start",
     "/api/refine/batch", "/api/refine/detect", "/api/refine/rembg", "/api/refine/upscale",
-    "/api/rembg/download", "/api/rembg/remove", "/api/controlnet/download", "/api/controlnet/preview",
+    "/api/rembg/download", "/api/rembg/remove", "/api/controlnet/download", "/api/controlnet/preview", "/api/controlnet/savemap",
     "/api/train/start", "/api/train/resume", "/api/pairs/start",
     "/api/dataset/tag", "/api/dataset/caption", "/api/dataset/model/download",
 })

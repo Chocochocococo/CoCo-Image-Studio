@@ -303,6 +303,34 @@ def summarize(pipe):
     return "\n".join(lines)
 
 
+def _run(text, tokenizer, encoder, want_pooled, clip_skip, minimum, norm):
+    """一段提示詞、一個編碼器：分塊編碼再沿序列接起來。pooled 取第一塊的"""
+    chunks = tokenize_weighted(tokenizer, text)
+    zs, pooled = [], None
+    for i, (ids, wts) in enumerate(chunks):
+        z, p = encode_chunk(tokenizer, encoder, ids, wts,
+                            want_pooled and i == 0,
+                            clip_skip=clip_skip,
+                            min_clip_skip=minimum, norm=norm)
+        zs.append(z)
+        if p is not None and pooled is None:
+            pooled = p
+    return torch.cat(zs, dim=1), pooled
+
+
+@torch.inference_mode()
+def encode_text(pipe, text, clip_skip=2, norm=True):
+    """只編碼一段正面的提示詞（分區提示詞的方框用，core/regions.py）：回傳 hidden states（SDXL 是兩個編碼器接起來的），
+    跟 encode_prompt 的正面那份（補長度之前）逐位元相同"""
+    is_sdxl = getattr(pipe, "text_encoder_2", None) is not None
+    minimum = 2 if is_sdxl else 1
+    z, _ = _run(text, pipe.tokenizer, pipe.text_encoder, False, clip_skip, minimum, norm)
+    if not is_sdxl:
+        return z
+    z2, _ = _run(text, pipe.tokenizer_2, pipe.text_encoder_2, True, clip_skip, minimum, norm)
+    return torch.cat([z, z2], dim=-1)
+
+
 @torch.inference_mode()
 def encode_prompt(pipe, prompt, negative, clip_skip=2, norm=True):
     """回傳 diffusers 管線需要的四個張量"""
@@ -311,17 +339,7 @@ def encode_prompt(pipe, prompt, negative, clip_skip=2, norm=True):
     minimum = 2 if is_sdxl else 1
 
     def run(text, tokenizer, encoder, want_pooled):
-        chunks = tokenize_weighted(tokenizer, text)
-        zs, pooled = [], None
-        for i, (ids, wts) in enumerate(chunks):
-            z, p = encode_chunk(tokenizer, encoder, ids, wts,
-                                want_pooled and i == 0,
-                                clip_skip=clip_skip,
-                                min_clip_skip=minimum, norm=norm)
-            zs.append(z)
-            if p is not None and pooled is None:
-                pooled = p
-        return torch.cat(zs, dim=1), pooled
+        return _run(text, tokenizer, encoder, want_pooled, clip_skip, minimum, norm)
 
     if not is_sdxl:
         pe, _ = run(prompt, pipe.tokenizer, pipe.text_encoder, False)

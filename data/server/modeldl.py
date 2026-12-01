@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""下載模型：給還沒有模型的人試用的模型（Anima Aesthetic），以及拆分式模型缺少的 VAE、文字編碼器。
+"""下載模型：給還沒有模型的人試用的模型（Anima Aesthetic），以及拆分式模型缺少的 VAE、文字編碼器
+（MOSS-Image 另外有用指示修圖要的 LoRA）。
 
 不會自動下載，使用者在設定的「資源資料夾」按了才下載。來源是官方的 Hugging Face（不用登入），版本固定，
 下載完照公布的 SHA256 檢查。下載中斷（網路斷掉、關掉 CoCo）留著已經下載的部分，下次按下載從斷掉的地方接著下載；
@@ -27,6 +28,9 @@ _KLEIN4 = ("Comfy-Org/vae-text-encorder-for-flux-klein-4b", "5f526678002e43af555
 _KLEIN9 = ("Comfy-Org/vae-text-encorder-for-flux-klein-9b", "3f62d9d8ae1fec33c6e91453d5c712855b096b55")
 # FLUX.1 的文字編碼器（ComfyUI 官方的庫，Apache 2.0；CLIP-L 本身是 OpenAI 的 MIT）
 _FLUXTE = ("comfyanonymous/flux_text_encoders", "6af2a98e3f615bdfa612fbd85da93d1ed5f69ef5")
+# MOSS-Image 的零件（ComfyUI 官方重新包裝的，Apache 2.0）：VAE 是 BFL 的 FLUX.2 small decoder、文字編碼器是 Qwen3.5-9B，
+# 兩個原本的授權也都是 Apache 2.0
+_MOSS = ("Comfy-Org/MOSS-Image", "2929efe3cdd506c0a430bcfca70a9a8d805cc095")
 _ANIMA_LICENSE = ("CircleStone Labs Non-Commercial License", f"{_HF}/circlestone-labs/Anima/blob/main/LICENSE.md")
 _APACHE = ("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0")
 _MIT = ("MIT", "https://github.com/openai/CLIP/blob/main/LICENSE")
@@ -66,6 +70,15 @@ FILES = {
                         "6e480b09fae049a72d2a8c5fbccb8d3e92febeb233bbe9dfe7256958a9167635", _APACHE),
     "clip_l": _file("te", _FLUXTE, "clip_l.safetensors", 246144152,
                     "660c6f5b1abae9dc498ac2d21e1347d2abdb0cf6c0c0c8576cd796491d9a6cdd", _MIT),
+    # 2026-11-10 下載、核對過 SHA256，實際用來生成過
+    "flux2-vae_small": _file("vae", _MOSS, "vae/flux2-vae_small.safetensors", 249521340,
+                             "d8d52ba036475f5fb07c8b435e176d3d97ebfa82f0d1a1c317f9cc1e25bd013b", _APACHE),
+    "qwen3.5_9b_int8_convrot": _file("te", _MOSS, "text_encoders/qwen3.5_9b_int8_convrot.safetensors", 9748121532,
+                                     "32e3787472f708fa5f83624acbf5ef23f7fc89c439e05065ea57cfe5a97f025a", _APACHE),
+    # MOSS-Image 用指示修圖的 LoRA（社群的 chinoll/Moss-Image-Edit，原作沒寫授權；Comfy-Org 的庫整個標 Apache 2.0，
+    # 跟原作的 adapter_model.safetensors 逐位元相同）。2026-11-15 使用者同意下載、核對過 SHA256，實際用來修過圖
+    "moss_image_edit_lora_rank_64_bf16": _file("lora", _MOSS, "loras/moss_image_edit_lora_rank_64_bf16.safetensors", 297382216,
+                                               "17a48b8c605dcffdedb92a2b887d18cf316505be90802717669fb6556098dcdf", _APACHE),
 }
 # 試用模型：主模型與它的零件（零件已經有相符的就不下載）
 TRIAL = {"model": "anima-aesthetic-v1.1", "arch": "anima"}
@@ -76,15 +89,19 @@ PARTS = {("anima", "vae"): "qwen_image_vae", ("anima", "te"): "qwen_3_06b_base",
          ("qwen21", "vae"): "qwen_image_2.1_vae_bf16", ("qwen21", "te"): "qwen3vl_8b_int8_convrot",
          ("klein4", "vae"): "flux2-vae", ("klein4", "te"): "qwen_3_4b",
          ("klein9", "vae"): "flux2-vae", ("klein9", "te"): "qwen_3_8b_fp8mixed",
-         **{(a, k): v for a in assets.FLUX1_ARCHS for k, v in (("vae", "ae"), ("te", "t5xxl_fp16"), ("clip", "clip_l"))}}
+         **{(a, k): v for a in assets.FLUX1_ARCHS for k, v in (("vae", "ae"), ("te", "t5xxl_fp16"), ("clip", "clip_l"))},
+         ("moss", "vae"): "flux2-vae_small", ("moss", "te"): "qwen3.5_9b_int8_convrot",
+         # 不是生成的零件：用 MOSS-Image 用指示修圖時才用（assets.moss_edit_lora、server/handler 自動套上）
+         ("moss", "edit"): "moss_image_edit_lora_rank_64_bf16"}
 # 零件跟另一個架構完全一樣的：下載清單只列一次，標題改成這個（FLUX.1 dev、schnell、Kontext 用同一套零件）
 SAME_PARTS = {"flux1s": "flux1", "kontext": "flux1"}
 GROUP_TITLE = {"flux1": "FLUX.1（dev、schnell、Kontext）"}
 
 # 下載到哪裡：資源資料夾裡名字是這些的優先（模型的 Diffusers、StableDiffusion 是別種格式的）
-PREFER = {"model": ("diffusionmodels", "diffusion_models", "unet"), "vae": ("vae",), "te": ("textencoders", "text_encoders", "clip")}
+PREFER = {"model": ("diffusionmodels", "diffusion_models", "unet"), "vae": ("vae",), "te": ("textencoders", "text_encoders", "clip"),
+          "lora": ("lora", "loras")}
 # 使用者的資料夾都沒有時用 CoCo 自己的（server/modelhome.py：拆分式主模型放 diffusion_models）
-OWN = {"model": "diffusion_models", "vae": "vae", "te": "text_encoders"}
+OWN = {"model": "diffusion_models", "vae": "vae", "te": "text_encoders", "lora": "loras"}
 
 _DL = download.Jobs()            # 工作（"trial" 或檔案的鍵）→ 進度
 

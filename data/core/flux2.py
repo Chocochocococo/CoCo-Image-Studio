@@ -303,6 +303,20 @@ def convert_vae(vsd):
     return out
 
 
+def vae_config(vsd):
+    """VAE 的設定。解碼器比較小的那份（flux2-vae_small，MOSS-Image 官方附的；編碼器與 latent 跟一般的一樣）
+    解碼器每一級的通道數從權重讀；一般的那份跟編碼器一樣，設定照官方原樣（不多寫一格）"""
+    cfg = dict(VAE)
+    n = len(VAE["block_out_channels"])
+    try:
+        dec = tuple(int(vsd[f"decoder.up_blocks.{n - 1 - i}.resnets.0.conv1.weight"].shape[0]) for i in range(n))
+    except KeyError:
+        return cfg
+    if dec != tuple(VAE["block_out_channels"]):
+        cfg["decoder_block_out_channels"] = dec
+    return cfg
+
+
 def load_vae(vae_path, dtype, log=print):
     from diffusers import AutoencoderKLFlux2
     from safetensors.torch import load_file
@@ -315,7 +329,7 @@ def load_vae(vae_path, dtype, log=print):
     if conv is None or conv.shape[1] != 32 or "bn.running_mean" not in vsd:
         raise RuntimeError(i18n.tr("eng.f2.notVae", name=Path(vae_path).name))
     # diffusers 載入時整顆轉成 bf16，bn 的統計值也是
-    return _build(AutoencoderKLFlux2, dict(VAE), {k: v.to(dtype) if v.is_floating_point() else v for k, v in vsd.items()},
+    return _build(AutoencoderKLFlux2, vae_config(vsd), {k: v.to(dtype) if v.is_floating_point() else v for k, v in vsd.items()},
                   "　vae", log)
 
 
@@ -586,15 +600,30 @@ def _snap(v):
 
 # ---------------------------------------------------------------- 用指示修圖（參考圖）
 
+EDIT_PX = 1024 * 1024        # 官方管線的參考圖超過這麼多像素才縮小
+
+
+def edit_work(ratio):
+    """用指示修圖只改塗到的地方時畫多大（inpaint.plan_edit）：1024² 以內、往下對齊 16。
+    官方管線的參考圖在 1024² 以內就不縮放（只往下對齊 16），裁出來的那塊與畫的這張一格對一格"""
+    w = int(math.sqrt(EDIT_PX * ratio) // 16 * 16)
+    h = int(math.sqrt(EDIT_PX / ratio) // 16 * 16)
+    return max(MULTIPLE * 8, w), max(MULTIPLE * 8, h)
+
+
 def edit_images(req):
     """修圖的參考圖：正在修的這張（圖1）＋其他參考圖（圖2、圖3），照順序交給官方管線
     （每張縮到約 100 萬像素以內、對齊 16，VAE 編碼後接在畫的這張後面，位置編碼的時間軸照順序分開）。
+    正在修的這張也可以是裁好的圖（只改塗到的地方時，pipeline._inpaint 傳進來的）。
     透明的地方鋪白：管線轉 RGB 時直接丟掉透明度，底下的顏色常常是黑的或亂的"""
     from PIL import Image
     out = []
     for f in [req["edit_image"], *(req.get("edit_refs") or [])]:
-        im = Image.open(f)
-        im.load()
+        if isinstance(f, Image.Image):
+            im = f
+        else:
+            im = Image.open(f)
+            im.load()
         if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             im = im.convert("RGBA")
             bg = Image.new("RGB", im.size, (255, 255, 255))
@@ -645,13 +674,18 @@ def generate(pipe, req, on_step=None, log=print):
     shift = effective_shift(getattr(pipe, "_coco_f2_shift", SHIFT), w, h, steps)
     sig = sigmas(steps, shift)
     extra, restore = {}, None
-    if req.get("edit_image"):
+    if req.get("edit_image") is not None:
         # 修圖：提示詞照一般的編碼（klein 的文字編碼器不看圖），參考圖交給管線；σ 照畫的這張的大小算（官方也是）
         conds = edit_images(req)
-        names = [Path(req["edit_image"]).name, *(Path(f).name for f in (req.get("edit_refs") or []))]
+        names = [req.get("_edit_name") or Path(req["edit_image"]).name, *(Path(f).name for f in (req.get("edit_refs") or []))]
         log(i18n.tr("eng.editFrom", model="FLUX.2", name=names[0], w=conds[0].width, h=conds[0].height)
             + (i18n.tr("eng.editRefs", names=i18n.join(names[1:])) if len(names) > 1 else ""))
         extra = {"image": conds}
+        if req.get("_mask") is not None:
+            # 只改塗到的地方（pipeline._inpaint）：裁出來的那塊同時是起點，strength 1 從純雜訊畫，
+            # 每一步把範圍外換回原圖（跟局部重繪同一套，紀錄由 _inpaint 寫）
+            latents, sig, steps, restore = _prepare_img2img(pipe, req, generator, w, h, shift, lambda *a: None)
+            extra["latents"] = latents
     elif req.get("init_image"):
         latents, sig, steps, restore = _prepare_img2img(pipe, req, generator, w, h, shift, log)
         extra = {"latents": latents}

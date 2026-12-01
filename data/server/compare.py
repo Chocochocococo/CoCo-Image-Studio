@@ -145,16 +145,50 @@ def add_images(con, sid, ids, name="", paths=None, auto=""):
                 d[sid]["auto"] = str(auto)
         s = d[sid]
         have = {_norm(it["path"]) for it in s["items"]}
-        added = 0
+        added = []
         rnd = int(s.get("round") or 1)
         for p in paths:
             if _norm(p) not in have:
                 s["items"].append({"path": p, **({"reach": rnd} if rnd > 1 else {})})
                 have.add(_norm(p))
-                added += 1
+                added.append(p)
         s["updated"] = _stamp(d)
         _save(d)
-    return {"id": sid, "added": added, "count": len(d[sid]["items"])}
+    # added_paths：這次真的加進去的（AI 整理的紀錄要記，復原時只拿掉這幾張；server/mcporg.py）
+    return {"id": sid, "added": len(added), "count": len(d[sid]["items"]), "added_paths": added}
+
+
+def find_by_name(name):
+    """沒封存的組裡，名稱一樣（不分大小寫、頭尾空白不算）的那組 id；沒有回空字串。AI 整理用名稱指定比較組"""
+    want = str(name or "").strip().lower()
+    if not want:
+        return ""
+    d = _load()
+    hits = [(s.get("updated", 0), sid) for sid, s in d.items()
+            if not s.get("archived") and str(s.get("name") or "").strip().lower() == want]
+    return max(hits)[1] if hits else ""
+
+
+def remove_paths(sid, paths, drop_empty=False):
+    """從一組拿掉這幾張（AI 整理的復原）；drop_empty：拿光了就把那組刪掉（那組是 AI 建的）。回傳拿掉幾張"""
+    gone = {_norm(p) for p in paths or []}
+    with _LOCK:
+        d = _load()
+        s = d.get(str(sid))
+        if s is None or not gone:
+            return 0
+        before = s.get("items") or []
+        keep = [it for it in before if _norm(it.get("path", "")) not in gone]
+        n = len(before) - len(keep)
+        if not n:
+            return 0
+        if keep or not drop_empty:
+            s["items"] = keep
+            s["updated"] = _stamp(d)
+        else:
+            del d[str(sid)]
+        _save(d)
+    return n
 
 
 def update_set(sid, name=None, items=None, round=None, done=None, archived=None):

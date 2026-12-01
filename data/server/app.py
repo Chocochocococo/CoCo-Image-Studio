@@ -8,7 +8,7 @@ import webbrowser
 from pathlib import Path
 
 from .handler import Handler, Server
-from .library import run_index
+from .library import eagle_sources, run_index
 from .resources import model_arch
 from .state import APP_PORT, APP_VERSION, DB_PATH, SET, C, db, load_ui
 from .userdata import prepare_files
@@ -69,6 +69,8 @@ def main():
         ensure_default_output()
         for d in GI.SCAN_DIRS:
             print("  " + tr("srv.app.scan", d=d))
+        for e in eagle_sources():
+            print("  " + tr("srv.app.scanEagle", d=e["path"]))
         print("\n  " + tr("srv.app.indexing"))
         r = run_index()
         if r.get("error"):
@@ -93,6 +95,15 @@ def main():
     finally:
         con.close()
     srv = Server(("127.0.0.1", APP_PORT), Handler)
+    from . import nsfw
+    nsfw.start(WORKER)       # 圖庫的 NSFW 分級：設定開了模糊才判斷，開 CoCo 時與之後每小時看一次（server/nsfw.py）
+    from .library import index_new
+    WORKER.on_saved = index_new   # 生成完的圖馬上收進圖庫，不用整個重新掃描（使用者回報 2026-11-25）
+    from . import mcp
+    try:
+        mcp.sync_token_file()     # AI 助理（MCP）：開著才寫這次的通行碼檔，關著刪掉上次留下的（server/mcp.py）
+    except OSError as e:
+        print("  [!] " + tr("srv.mcp.tokenFail", e=e))
     url = f"http://127.0.0.1:{APP_PORT}"
     print("  " + tr("srv.app.started", url=url))
     print("  " + tr("srv.app.count", n=n))

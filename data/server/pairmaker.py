@@ -160,7 +160,9 @@ def auto_plan(data):
     arch = model_arch(model) if model and Path(model).is_file() else ""
     if not arch:
         return {"error": tr("srv.pm.needBase")}
-    prompts = [ln.strip() for ln in str(data.get("prompts") or "").splitlines() if ln.strip()][:20]
+    # # 註解拿掉（生成前一律拿掉，prompts.strip_comments）：畫的與寫進 .txt 的都不含註解；整行只有註解的不算一則
+    from .prompts import strip_comments
+    prompts = [p for p in (strip_comments(ln).strip() for ln in str(data.get("prompts") or "").splitlines()) if p][:20]
     if not prompts:
         return {"error": tr("srv.pm.needPrompts")}
     try:

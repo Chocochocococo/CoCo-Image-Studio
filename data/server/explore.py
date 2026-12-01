@@ -198,6 +198,7 @@ DB_FILE = Path(C.DB_PATH).parent / "explore.db"
 INDEX_BATCH = 64
 DIM = 768
 _EAGLE_CACHE = {}          # 檔案庫路徑 → {eagle id: (mtime, item)}
+_EAGLE_LOCK = threading.Lock()
 _IDX = {"running": False, "phase": "", "done": 0, "total": 0, "error": "", "warn": [], "finished": 0.0}
 _MAT = {"ver": -1, "keys": [], "mat": None}
 _VER = [0]
@@ -226,13 +227,7 @@ def _sync_refs(con, sources):
     items, warns = [], []
     for s in sources:
         if s["kind"] == "eagle":
-            known = _eagle_known(con, s["path"])
-            got, err = _eagle_items(s, known)
-            if known.pop("_read", 0):
-                con.execute("DELETE FROM eagle WHERE lib = ?", (s["path"],))
-                con.executemany("INSERT INTO eagle(lib, eid, stamp, item) VALUES (?,?,?,?)",
-                                [(s["path"], eid, st, json.dumps(it, ensure_ascii=False) if it else None)
-                                 for eid, (st, it) in known.items()])
+            got, err = eagle_scan(con, s)
         else:
             got, err = _folder_items(s)
         if err:
@@ -255,6 +250,22 @@ def _sync_refs(con, sources):
     return len(items), warns
 
 
+def eagle_scan(con, src):
+    """Eagle 檔案庫裡選到的圖（_eagle_items）→ (items, 錯誤訊息)。讀過的結果記進 explore.db 的 eagle 表，
+    下次只讀改過的。探索的參考圖與圖庫（server/library.py 的 Eagle 檔案庫）共用這份：兩邊可能同時在跑
+    （探索的索引在背景執行緒），記憶體裡那份快取一次只給一邊改"""
+    with _EAGLE_LOCK:
+        known = _eagle_known(con, src["path"])
+        got, err = _eagle_items(src, known)
+        if known.pop("_read", 0):
+            con.execute("DELETE FROM eagle WHERE lib = ?", (src["path"],))
+            con.executemany("INSERT INTO eagle(lib, eid, stamp, item) VALUES (?,?,?,?)",
+                            [(src["path"], eid, st, json.dumps(it, ensure_ascii=False) if it else None)
+                             for eid, (st, it) in known.items()])
+            con.commit()
+    return got, err
+
+
 def _eagle_known(con, lib):
     """Eagle 讀過的結果：記憶體裡有就用，沒有就從 explore.db 讀回來"""
     known = _EAGLE_CACHE.get(lib)
@@ -263,6 +274,26 @@ def _eagle_known(con, lib):
                  for r in con.execute("SELECT eid, stamp, item FROM eagle WHERE lib = ?", (lib,))}
         _EAGLE_CACHE[lib] = known
     return known
+
+
+def forget_eagle(lib, eids):
+    """丟進 Eagle 垃圾桶的那幾項：讀過的結果拿掉，下次掃描一定重讀它的 metadata.json（會看到 isDeleted、不再收進來）。
+    不靠 mtime.json 有沒有跟著變；檔案庫路徑的大小寫、斜線可能跟設定裡寫的不同，照同一個路徑比"""
+    import os
+    key = lambda p: os.path.normcase(os.path.abspath(str(p)))
+    eids = {str(e) for e in eids}
+    with _EAGLE_LOCK:
+        for k, known in _EAGLE_CACHE.items():
+            if key(k) == key(lib):
+                for e in eids:
+                    known.pop(e, None)
+        con = db()
+        try:
+            libs = [r[0] for r in con.execute("SELECT DISTINCT lib FROM eagle") if key(r[0]) == key(lib)]
+            con.executemany("DELETE FROM eagle WHERE lib = ? AND eid = ?", [(l, e) for l in libs for e in eids])
+            con.commit()
+        finally:
+            con.close()
 
 
 def lib_key(path):

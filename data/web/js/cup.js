@@ -62,6 +62,17 @@ export function finish(s) {
   return picked.length;
 }
 
+// 並排、格狀、滑桿的「只看」（使用者 2026-10-31）：all＝全部；adv＝晉級，淘汰賽打到目前這一輪的（第 2 輪起才有）；
+// win＝標了勝出的。找不到的圖不算。選的那種這組一張都沒有就照全部看（選擇本身不改，換到有的組又會生效）。
+// 回傳 {show: 實際用的那種, items: 要列的圖（照原本的順序）, n: 每種各幾張}
+export function shown(s, want) {
+  const adv = roundOf(s) > 1 ? alive(s) : [];
+  const win = s.items.filter(it => it.winner && !it.missing);
+  const n = {all: s.items.length, adv: adv.length, win: win.length};
+  const show = want !== "all" && n[want] ? want : "all";
+  return {show, items: show === "adv" ? adv : show === "win" ? win : s.items, n};
+}
+
 // 重新開始：全部回到第一輪（勝出標記留著，下次「就選這些」才換掉）
 export function restart(s) {
   for (const it of s.items) { it.reach = 1; it.adv = false; }

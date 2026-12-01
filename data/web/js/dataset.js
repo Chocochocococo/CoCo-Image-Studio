@@ -17,6 +17,8 @@ import {partPct, size} from "./modeldl.js";
 import {pickFolder} from "./setup.js";
 import {useTrainConfig} from "./train.js";
 import {keepUnsaved, serial} from "./inflight.js";
+import {copyable} from "./viewer.js";
+import {datasetDialog} from "./dspick.js";
 
 const D = {ui: null, dir: "", items: [], idx: 0, sel: new Set(), last: -1, opts: null, model: null,
            job: null, poll: 0, view: "review", stats: null, timer: 0, chips: null, dlArm: false, trashArm: false,
@@ -394,7 +396,9 @@ function reviewView() {
         h("span.dim.small", {text: `${D.idx + 1} / ${D.items.length}`}),
         h("button.mini", {type: "button", "data-i18n-aria": "ds.next", on: {click: () => jump(1)}}, "→"),
         h("span.sp"), h("span.dim.small.dssaved", {id: "dsSaved"}), coverBtn(it)),
-      h("div.rflab", {}, h("b", {"data-i18n": "ds.tags"})),
+      // 複製這張圖的標籤拿去生成台試（使用者要求）：跟看大圖的「複製全部」同一套；按下去才讀，還沒存的修改也算
+      h("div.rflab", {}, h("b", {"data-i18n": "ds.tags"}), h("span.sp"),
+        copyable(h("span.mini", {"data-i18n": "ds.copyTags"}), () => cur()?.tags || "")),
       h("div.dschips", {}, D.chips.el),
       h("div.rflab", {}, h("b", {"data-i18n": "ds.desc"}), h("span.sp"),
         h("label.dschk", {}, h("input", {type: "checkbox", checked: auto, on: {change: e => { saveUi({dstrans: e.target.checked}); if (e.target.checked) doTrans(); }}}),
@@ -446,6 +450,7 @@ function selBar() {
     h("button.mini", {type: "button", "data-i18n": "ds.selInvert", on: {click: pick(i => !D.sel.has(i.path))}}),
     h("button.mini", {type: "button", "data-i18n": "ds.selUntagged", on: {click: pick(i => !i.has_txt)}}),
     h("span.sp"),
+    h("button.mini", {type: "button", "aria-haspopup": "dialog", "data-i18n": "ds.transfer", disabled: !n, on: {click: transferSel}}),
     h("button.mini", {type: "button", "data-i18n": "ds.redesc", disabled: !n || !jcReady() || D.job?.running,
                       on: {click: () => runDesc([...D.sel])}}),
     h("button.mini", {type: "button", "data-i18n": "ds.retag", disabled: !n || !D.model?.dir || D.job?.running,
@@ -466,6 +471,32 @@ async function trashSel() {
   say(t("ds.trashed", {n: d.moved}), "ok");
   drawPanel();
   drawStage();
+}
+
+// 選的圖搬移或複製到另一個資料集（使用者要求 2026-11-13；server/dataset.transfer）：.txt 與 _tags_only 的備份一起帶。
+// 先把還沒存的標籤存好，帶過去的 .txt 才是最新的；存不進去就不搬（原因 saveOnce 已經寫在訊息欄）。
+// 搬移還是複製記住上次選的（介面偏好 dsxmode，預設複製：原本的資料集不會少圖）
+async function transferSel() {
+  if (await saveNow()) return;
+  const paths = [...D.sel], n = paths.length, from = D.dir;
+  datasetDialog({
+    title: t("ds.transferTitle", {n}), hint: "ds.transferHint", skip: from, modes: ["move", "copy"], mode: D.ui.dsxmode,
+    runText: m => t(m === "move" ? "lib.doMove" : "lib.doCopy", {n}),
+    onMode: m => saveUi({dsxmode: m}),
+    onRun: async (dest, mode) => {
+      const d = await post("/api/dataset/transfer", {dir: from, targets: paths, dest, mode}).catch(e => ({error: e.message}));
+      if (d.error) { say(d.error, "err"); return; }
+      if (D.dir !== from) return;                     // 等的時候換了資料集：這邊不用重畫
+      if (mode === "move") {
+        D.sel = new Set([...D.sel].filter(p => !paths.includes(p)));
+        await reload();
+        D.stats = null;
+        drawPanel();
+      }
+      drawStage();
+      const fail = d.failed ? ` · ${t("lib.failed", {n: d.failed})}${d.errors?.[0] ? `（${d.errors[0]}）` : ""}` : "";
+      say(t(mode === "move" ? "ds.moved" : "ds.copied", {n: d.done, dest: d.dir.split(/[\\/]/).pop()}) + fail, d.failed ? "err" : "ok");
+    }});
 }
 
 function grid() {

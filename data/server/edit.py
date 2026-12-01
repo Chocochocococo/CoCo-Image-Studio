@@ -323,7 +323,7 @@ def export(con, data):
     拼接（collage: [圖庫 id…]）沒有單一來源圖：不帶生成參數。
     檔名照 ⚙ 設定的格式（EDIT_NAME／COLLAGE_NAME，core/naming.py）：存進圖庫時整個格式都用（/ 前面是輸出資料夾底下的資料夾），
     匯出到其他資料夾時只用檔名那段（使用者選的資料夾就是要存的地方）。
-    回傳 {path, id?（存進圖庫的話）} 或 {error}"""
+    回傳 {path, id?（存進圖庫的話）, white?（JPG 的透明處鋪了白）} 或 {error}"""
     from PIL import Image, PngImagePlugin
     collage = bool(data.get("collage"))
     row = None if collage else _src_row(con, data.get("src_id"))
@@ -405,6 +405,8 @@ def export(con, data):
         out.unlink(missing_ok=True)
         raise
     res = {"ok": True, "path": str(out)}
+    if fmt == "jpg" and alpha:
+        res["white"] = True                         # 透明的地方鋪了白：前端告訴使用者（人工去背後選了 JPG）
     if to_library:
         try:
             import gallery_index as GI

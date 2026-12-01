@@ -25,8 +25,9 @@ import {multiEnabled, on, openWindow, send} from "./sync.js";
 import {info} from "./hint.js";
 import {R as RCP} from "./recipes.js";
 import {bindRecipeTab, loadRecipeTab, markRecipeSel, recipeDetail, recipeGrid, recipeInUse, recipeTools} from "./recipelib.js";
-import {bindTagTab, loadTagTab, tagDetail, tagGrid, tagInUse, tagTools} from "./taglib.js";
+import {bindTagTab, loadTagTab, tagDetail, tagGrid, tagTools} from "./taglib.js";
 import {keyedDelay} from "./inflight.js";
+import {dirTree, indexTree} from "./dirtree.js";
 
 const KINDS = ["model", "lora", "vae", "te", "embedding"];
 const TABS = [...KINDS, "recipe", "tags"];
@@ -35,14 +36,22 @@ const isTags = () => A.kind === "tags";
 const SIDES = ["PROMPT", "NEGATIVE"];
 const SORTS = ["name", "recent", "uses", "size"];
 // 架構代碼 → 顯示名稱。sd＝SD 系列通用（VAE、CLIP），qwenimage＝Anima 與 Krea 2 共用的 VAE，
-// flux2＝FLUX.2 klein 4B、9B 共用的 VAE，flux1＝FLUX.1 的 LoRA（dev、schnell 共用），clipl＝CLIP-L（SD 系列與 FLUX.1），
+// flux2＝FLUX.2 klein 4B、9B 與 MOSS-Image 共用的 VAE，flux1＝FLUX.1 的 LoRA（dev、schnell 共用），clipl＝CLIP-L（SD 系列與 FLUX.1），
 // t5＝T5-XXL（FLUX.1 的文字編碼器），partial＝CoCo 還不能載入的單檔
 const ARCH_NAME = {...ARCH_LABEL, sd: "SD", qwenimage: "Qwen Image", flux2: "FLUX.2", flux1: "FLUX.1", clipl: "CLIP-L", t5: "T5",
                    other: "other", partial: "partial"};
 const FLUX1 = ["flux1", "flux1s", "kontext"];
 
-const A = {el: null, page: false, ui: null, kind: "model", data: {}, q: "", onlyOk: true, fav: false, folder: "", sort: "name",
+// folders：資料夾篩選（樹，連子資料夾；選好幾個是任一個）；tags：自訂標籤篩選（tagMode：all 全部都要有、any 任一個）；
+// allTags：各分頁共用的自訂標籤（/api/assets 的 allTags，加標籤時的自動完成）。docs/ASSETS_PLAN.md，使用者 2026-11-28
+const A = {el: null, page: false, ui: null, kind: "model", data: {}, q: "", onlyOk: true, fav: false, folders: [], sort: "name",
+           tags: [], tagMode: "all", allTags: [], openDirs: new Set(), idle: "", view: "", dupeSel: new Set(), dupeMsg: "",
+           civitaiKey: false, cvJob: null, cvTimer: 0, cvArmed: 0, cvMsg: "", cvMsgKind: "",
            sel: null, back: null, presets: null};
+// 到 Civitai 查詢（ASSETS_PLAN 的 F2，server/civitai.py）：Civitai 上有的種類（文字編碼器不算）
+const CV_KINDS = ["model", "lora", "vae", "embedding"];
+// 使用情況的篩選（ASSETS_PLAN 的 E）：超過幾天沒用（沒用過的也算）、從沒用過。最後一次用＝在 CoCo 點過（last）與用過它的最新一張圖（lastImg）取比較晚的
+const IDLE = ["", "d30", "d90", "d180", "never"];
 // 筆記與品質標籤：停 0.6 秒沒再打字才存，每個資源各排各的、分類與名稱在打字的當下就記住
 // （以前共用一個計時器、送出時才讀目前的分類：改了模型的筆記馬上切到 LoRA，會存成同名 LoRA 的筆記；改另一個會取消前一個）
 const later = keyedDelay(600);
@@ -58,7 +67,7 @@ function compatible(kind, a) {
   if (a === "sd" || a === "clipl") return m === "sdxl" || m === "sd15";
   if (a === "flux1" || a === "t5") return FLUX1.includes(m);          // FLUX.1 的 LoRA 大多 dev、schnell 都能套
   if (a === "qwenimage") return m === "anima" || m === "krea2";
-  if (a === "flux2") return m === "klein4" || m === "klein9";
+  if (a === "flux2") return m === "klein4" || m === "klein9" || m === "moss";      // FLUX.2 的 VAE：klein 與 MOSS-Image 共用
   if (a === "zimage" && kind === "te") return m === "zimage" || m === "klein4";   // Qwen3-4B 兩個共用
   if (a === "zimage" && kind === "vae") return m === "zimage" || FLUX1.includes(m);  // ae.safetensors：Z-Image 與 FLUX.1 共用
   return a === m;
@@ -130,20 +139,22 @@ function build() {
   A.el = h(A.page ? "div.assets.apage" : "div.assets",
            A.page ? {} : {role: "dialog", "aria-modal": "true", "aria-labelledby": "assetTitle", hidden: true},
     h("div.apanel.alib", {},
-      h("aside.aside", {},
+      // 頂端一列：標題、使用中（標籤分頁換成搜尋與篩選）、開到新視窗與關閉，三個高度對齊；下面才是三欄（使用者要求 2026-11-29）
+      h("div.ahead", {},
         h("h2.title", {id: "assetTitle", "data-i18n": "assets.title"}),
+        h("div.ainuse", {id: "assetInUse"}),
+        h("div.acorner", {},
+          !A.page && multiEnabled(A.ui?.multiwin)
+            ? h("button.round", {type: "button", "data-i18n-aria": "assets.popout", "data-i18n-title": "assets.popout",
+                                 on: {click: popOut}}, "⧉") : null,
+          h("button.round", {type: "button", "data-i18n-aria": "view.close", "data-i18n-title": "view.close",
+                             on: {click: closeAssets}}, "✕"))),
+      h("aside.aside", {},
         h("div.atabs", {role: "tablist", "aria-orientation": "vertical", id: "assetTabs"}),
         h("div.atools", {id: "assetTools"})),
       h("div.amain", {},
-        h("div.ainuse", {id: "assetInUse", hidden: true}),
         h("div.agrid", {id: "assetGrid", role: "listbox", "data-i18n-aria": "assets.title"})),
-      h("aside.adetail", {id: "assetDetail"}),
-      h("div.acorner", {},
-        !A.page && multiEnabled(A.ui?.multiwin)
-          ? h("button.round", {type: "button", "data-i18n-aria": "assets.popout", "data-i18n-title": "assets.popout",
-                               on: {click: popOut}}, "⧉") : null,
-        h("button.round", {type: "button", "data-i18n-aria": "view.close", "data-i18n-title": "view.close",
-                           on: {click: closeAssets}}, "✕"))));
+      h("aside.adetail", {id: "assetDetail"})));
   if (!A.page) A.el.addEventListener("click", e => { if (e.target === A.el) closeAssets(); });
   if (A.page) $("app").replaceChildren(A.el); else document.body.append(A.el);
   translate(A.el);
@@ -159,7 +170,11 @@ export function resetAssetsFrame() {
 async function switchKind(kind, refresh = false) {
   A.kind = kind;
   $("assetGrid")?.classList.remove("tlgrid", "tlinbox");          // 標籤分頁的小卡片排法
-  A.folder = "";
+  A.folders = [];
+  A.tags = [];
+  A.view = "";
+  A.dupeMsg = "";
+  A.cvArmed = 0;
   A.sel = null;
   if (kind === "recipe") {
     bindRecipeTab(what => {
@@ -179,9 +194,10 @@ async function switchKind(kind, refresh = false) {
       if (!isTags()) return;
       if (what === "grid") tagGrid($("assetGrid"));
       else if (what === "sel") { tagGrid($("assetGrid")); tagDetail($("assetDetail")); }
-      else if (what === "tools") tagTools($("assetTools"));
+      else if (what === "detail") tagDetail($("assetDetail"));     // 只換右邊（內建標籤庫勾方框：牆不用重畫）
+      else if (what === "tools") tagTools($("assetTools"), $("assetInUse"));
       else if (what === "loading") $("assetGrid").replaceChildren(h("p.dim", {text: t("wall.loading")}));
-      else { drawTabs(); tagTools($("assetTools")); tagInUse($("assetInUse")); tagGrid($("assetGrid")); tagDetail($("assetDetail")); }
+      else { drawTabs(); tagTools($("assetTools"), $("assetInUse")); tagGrid($("assetGrid")); tagDetail($("assetDetail")); }
     });
     drawTabs();
     $("assetGrid").replaceChildren(h("p.dim", {text: t("wall.loading")}));
@@ -199,6 +215,8 @@ async function switchKind(kind, refresh = false) {
       const d = await get(`/api/assets?kind=${kind}`);
       if (d.error) throw new Error(d.error);
       A.data[kind] = d.items;
+      A.allTags = d.allTags || A.allTags;
+      A.civitaiKey = !!d.civitaiKey;
     } catch (e) {
       $("assetGrid").replaceChildren(h("p.dim", {text: t("assets.err", {msg: e.message || e})}));
       return;
@@ -208,11 +226,14 @@ async function switchKind(kind, refresh = false) {
   drawTabs();
   drawTools();
   drawAll();
+  // 另一個視窗（或關掉前）開始的「從 Civitai 查詢沒有資料的」還在跑：接著顯示進度
+  if (CV_KINDS.includes(kind) && !A.cvTimer) {
+    get("/api/assets/civitai/status").then(d => { if (d?.running) { A.cvJob = d; drawTools(); cvPoll(); } }).catch(() => {});
+  }
 }
 
 function drawAll() {
   if (isTags()) {
-    tagInUse($("assetInUse"));
     tagGrid($("assetGrid"));
     tagDetail($("assetDetail"));
     return;
@@ -238,10 +259,14 @@ function active() {
   return [(s[key] || {})[a]].filter(Boolean);
 }
 
-// Embedding 寫在正面或負面的哪一邊（都沒有是空陣列）
+// Embedding 寫在正面或負面的哪一邊（都沒有是空陣列）。檔名或觸發詞寫的都算（跟 server/assets.embedding_words 一樣）
+const embWords = it => [it.name, ...(it.triggers || [])].map(w => String(w).trim()).filter(Boolean);
+const embIn = (text, it) => embWords(it).some(w => hasEmb(text, w));
+const embOut = (text, it) => embWords(it).reduce((p, w) => removeEmb(p, w), text);
+
 function embSides(it) {
   const s = genSettings() || {};
-  return SIDES.filter(k => hasEmb(s[k], it.name));
+  return SIDES.filter(k => embIn(s[k], it));
 }
 
 function isActive(it) {
@@ -265,11 +290,132 @@ function drawTabs() {
     (k === "recipe" ? RCP.list : A.data[k]) ? h("span.c.mono", {text: (k === "recipe" ? RCP.list : A.data[k]).length}) : null)));
 }
 
+// ── 資料夾樹（dirtree.js，跟圖庫的資料夾篩選同一套）：最上層是資源來源的資料夾，底下照名字排（數字照大小），個數含子資料夾 ──
+const tail = p => String(p).replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+const dirOf = it => [String(it.root || "").replace(/[\\/]+$/, ""), ...String(it.rel || "").split(/[\\/]+/).filter(Boolean)].join("\\");
+const inDir = (it, v) => { const d = low(dirOf(it)), x = low(v); return d === x || d.startsWith(`${x}\\`); };
+
+function folderTops(items) {
+  const tops = new Map();
+  for (const it of items) {
+    const root = String(it.root || "").replace(/[\\/]+$/, "");
+    let node = tops.get(low(root));
+    if (!node) tops.set(low(root), node = {v: root, name: tail(root) || root, c: 0, kids: new Map()});
+    node.c += 1;
+    let path = root;
+    for (const part of String(it.rel || "").split(/[\\/]+/).filter(Boolean)) {
+      path = `${path}\\${part}`;
+      let kid = node.kids.get(low(part));
+      if (!kid) node.kids.set(low(part), kid = {v: path, name: part, c: 0, kids: new Map()});
+      kid.c += 1;
+      node = kid;
+    }
+  }
+  const byName = (a, b) => a.name.localeCompare(b.name, lang(), {numeric: true, sensitivity: "base"});
+  const done = n => ({...n, kids: [...n.kids.values()].map(done).sort(byName)});
+  return [...tops.values()].map(done);
+}
+
+function folderChip() {
+  const tops = folderTops(A.data[A.kind] || []);
+  const index = indexTree(tops);
+  const text = () => (A.folders.length
+    ? `${t("lib.folder")}：${index.get(A.folders[0])?.node.name || tail(A.folders[0])}${A.folders.length > 1 ? ` +${A.folders.length - 1}` : ""}`
+    : `${t("lib.folder")} ▾`);
+  const btn = h("button.chip", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "aria-pressed": String(A.folders.length > 0),
+                                title: A.folders.join("\n"),
+                                on: {click: e => openPop("popAssetDirs", e.currentTarget, () => {
+                                  const [find, box] = dirTree({tops, index, label: n => n.name, open: A.openDirs, chosen: () => A.folders,
+                                                               choose: list => { A.folders = list; paint(); drawGrid(); }});
+                                  return [h("div.hd", {}, h("h3.title", {"data-i18n": "lib.folder"}), h("span.dim", {"data-i18n": "lib.folderHint"})),
+                                          find, box];
+                                })}}, text());
+  const paint = () => {
+    btn.textContent = text();
+    btn.title = A.folders.join("\n");
+    btn.setAttribute("aria-pressed", String(A.folders.length > 0));
+  };
+  return tops.length ? btn : null;
+}
+
+// ── 自訂標籤的篩選：這一頁用到的標籤（附個數），點了只看有這個標籤的；選兩個以上可以切「全部都要有／任一個」──
+function tagCounts(items) {
+  const count = new Map();
+  for (const it of items) for (const x of it.tags || []) {
+    const k = low(x);
+    const cur = count.get(k) || {name: x, n: 0};
+    cur.n += 1;
+    count.set(k, cur);
+  }
+  return [...count.values()].sort((a, b) => b.n - a.n || a.name.localeCompare(b.name, lang()));
+}
+
+function tagFilter() {
+  const list = tagCounts(A.data[A.kind] || []);
+  if (!list.length && !A.allTags.length) return null;
+  return h("div.atagf", {},
+    h("div.atagh", {}, h("span.k", {"data-i18n": "assets.tags"}),
+      A.tags.length > 1 ? h("div.seg", {role: "group", "data-i18n-aria": "lib.loraMode"}, ["all", "any"].map(m => h("button", {
+        type: "button", "aria-pressed": String(A.tagMode === m), "data-i18n": `lib.loraMode.${m}`,
+        on: {click: () => { A.tagMode = m; drawTools(); drawGrid(); }}}))) : null,
+      h("span.sp"),
+      A.allTags.length ? h("button.mini", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "assets.tagManage",
+                                           on: {click: e => openPop("popAssetTags", e.currentTarget, tagManagePop)}}) : null),
+    list.length ? h("div.atagl", {}, list.map(x => h("button.chip", {
+      type: "button", "aria-pressed": String(A.tags.includes(low(x.name))),
+      on: {click: () => {
+        const k = low(x.name);
+        A.tags = A.tags.includes(k) ? A.tags.filter(y => y !== k) : [...A.tags, k];
+        drawTools();
+        drawGrid();
+      }}}, x.name, h("span.c.mono", {text: String(x.n)}))))
+      : h("p.dim.small", {"data-i18n": "assets.tagNone"}));
+}
+
+// 管理標籤：改名、刪除（每個資源上的這個標籤一起改，server/assets.rename_tag）
+function tagManagePop() {
+  const box = h("div.atagm");
+  const draw = () => box.replaceChildren(...(A.allTags.length ? A.allTags.map(x => {
+    const input = h("input.find", {type: "text", value: x.name, spellcheck: "false", "data-i18n-aria": "assets.tagRename"});
+    const del = h("button.mini.danger", {type: "button", "data-i18n": "assets.tagDel"});
+    let armed = false;
+    del.addEventListener("click", () => {
+      if (!armed) { armed = true; del.textContent = t("assets.tagDelSure"); return; }
+      apply(x.name, "");
+    });
+    return h("div.atagrow", {}, input,
+      h("button.mini", {type: "button", "data-i18n": "assets.tagRename", on: {click: () => { if (input.value.trim() && input.value.trim() !== x.name) apply(x.name, input.value); }}}),
+      del, h("span.c.mono", {text: String(x.n)}));
+  }) : [h("p.dim.small", {"data-i18n": "assets.tagNone"})]));
+  const apply = async (from, to) => {
+    const d = await post("/api/assets/tag", {from, to}).catch(e => ({error: e.message}));
+    if (d.error) return;
+    A.allTags = d.allTags || [];
+    // 已經載入的分頁就地改，不用重抓
+    const fl = low(from), now = String(to).split(/\s+/).filter(Boolean).join(" ").slice(0, 40);   // 跟 server/assets.clean_tags 一樣
+    for (const items of Object.values(A.data)) if (Array.isArray(items)) for (const it of items) {
+      if (!Array.isArray(it.tags) || !it.tags.some(y => low(y) === fl)) continue;
+      const next = [];
+      for (const y of it.tags) {
+        const v = low(y) === fl ? now : y;
+        if (v && !next.some(z => low(z) === low(v))) next.push(v);
+      }
+      it.tags = next;
+    }
+    A.tags = A.tags.filter(y => y !== fl);
+    draw();
+    translate(box);
+    drawTools();
+    drawGrid();
+    if (A.sel) drawDetail();
+  };
+  draw();
+  return [h("div.hd", {}, h("h3.title", {"data-i18n": "assets.tagManageTitle"})), h("p.hint", {"data-i18n": "assets.tagManageHint"}), box];
+}
+
 function drawTools() {
   if (isRecipe()) { recipeTools($("assetTools")); return; }
-  if (isTags()) { tagTools($("assetTools")); return; }
-  const items = A.data[A.kind] || [];
-  const folders = [...new Set(items.map(it => it.rel).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  if (isTags()) { tagTools($("assetTools"), $("assetInUse")); return; }
   const arch = ARCH_NAME[archNow()] || archNow() || "?";
   const box = $("assetTools");
   box.replaceChildren(...[
@@ -282,23 +428,51 @@ function drawTools() {
     h("button.chip", {type: "button", "aria-pressed": String(A.fav),
                       on: {click: e => { A.fav = !A.fav; e.currentTarget.setAttribute("aria-pressed", String(A.fav)); drawGrid(); }}},
       `★ ${t("assets.fav")}`),
-    folders.length ? h("select.chip", {"data-i18n-aria": "lib.folder", on: {change: e => { A.folder = e.target.value; drawGrid(); }}},
-      h("option", {value: "", text: t("assets.allFolders")}),
-      folders.map(f => h("option", {value: f, text: f, selected: f === A.folder}))) : null,
+    folderChip(),
+    A.kind === "model" || A.kind === "lora" ? h("label.asort", {},
+      h("span", {"data-i18n": "assets.idle"}),
+      h("select.chip", {"data-i18n-aria": "assets.idle", on: {change: e => { A.idle = e.target.value; drawGrid(); }}},
+        IDLE.map(k => h("option", {value: k, text: t(`assets.idle.${k || "any"}`), selected: A.idle === k})))) : null,
+    h("button.chip", {type: "button", "aria-pressed": String(A.view === "dupes"),
+                      on: {click: () => { A.view = A.view === "dupes" ? "" : "dupes"; A.dupeMsg = ""; drawTools(); drawGrid(); }}},
+      t("assets.dupes")),
+    cvBatch(),
     h("label.asort", {},
       h("span", {"data-i18n": "lib.sort"}),
       h("select.chip", {"data-i18n-aria": "lib.sort", on: {change: e => { A.sort = e.target.value; drawGrid(); }}},
         SORTS.map(k => h("option", {value: k, text: t(`assets.sort.${k}`), selected: A.sort === k})))),
+    tagFilter(),
   ].filter(Boolean));
   translate(box);
 }
 
 // ── 卡片 ──
+// 搜尋：名稱、資料夾、自訂標籤、觸發詞、備註、Civitai 的名稱與標籤
+function matches(it, q) {
+  const cv = it.civitai || {};
+  return low(it.name).includes(q) || low(it.rel).includes(q) || (it.tags || []).some(x => low(x).includes(q))
+    || it.triggers.some(x => low(x).includes(q)) || low(it.note).includes(q)
+    || low(cv.name).includes(q) || (cv.tags || []).some(x => low(x).includes(q));
+}
+
+function tagged(it) {
+  if (!A.tags.length) return true;
+  const mine = (it.tags || []).map(low);
+  return A.tagMode === "any" ? A.tags.some(x => mine.includes(x)) : A.tags.every(x => mine.includes(x));
+}
+
+function idleOk(it) {
+  if (!A.idle || (A.kind !== "model" && A.kind !== "lora")) return true;
+  const used = Math.max(it.last || 0, it.lastImg || 0);
+  if (A.idle === "never") return !used;
+  return !used || used < Date.now() / 1000 - Number(A.idle.slice(1)) * 86400;
+}
+
 function visible() {
   const q = low(A.q).trim();
   const list = (A.data[A.kind] || []).filter(it =>
-    (!q || low(it.name).includes(q) || low(it.rel).includes(q) || it.triggers.some(x => low(x).includes(q)) || low(it.note).includes(q))
-    && (!A.fav || it.fav) && (!A.folder || it.rel === A.folder)
+    (!q || matches(it, q))
+    && (!A.fav || it.fav) && (!A.folders.length || A.folders.some(v => inDir(it, v))) && tagged(it) && idleOk(it)
     && (!A.onlyOk || A.kind === "model" || compatible(A.kind, it.arch) || isActive(it)));
   const by = {
     name: (a, b) => a.name.localeCompare(b.name, lang()),
@@ -310,7 +484,7 @@ function visible() {
   return list.sort(by);
 }
 
-function picOf(it, big = false) {
+function picOf(it) {
   const glyph = () => h("span.aglyph", {text: ARCH_NAME[it.arch] || "—"});
   const img = src => {
     const el = h("img", {src, alt: "", loading: "lazy", decoding: "async"});
@@ -318,12 +492,12 @@ function picOf(it, big = false) {
     return el;
   };
   if (it.cover) {
-    return img(`/api/res/cover?kind=${A.kind}&path=${encodeURIComponent(it.path)}${big ? "" : "&thumb=1"}` +
+    return img(`/api/res/cover?kind=${A.kind}&path=${encodeURIComponent(it.path)}&thumb=1` +
                (it.coverv ? `&v=${encodeURIComponent(it.coverv)}` : ""));
   }
   if (it.sample) {
     return h("span.asample", {}, img(`/api/thumb?id=${it.sample.id}&v=${encodeURIComponent(it.sample.v)}`),
-      big ? null : h("span.abadge", {"data-i18n": "assets.fromGallery"}));
+      h("span.abadge", {"data-i18n": "assets.fromGallery"}));
   }
   return glyph();
 }
@@ -373,19 +547,19 @@ function weightRow(it) {
     out);
 }
 
-// ── 使用中：牆上方的一列小圖。點一下看它的詳細（LoRA 的 × 是拿掉） ──
+// ── 使用中：頂端一列的小圖（一直在，沒有就寫「（無）」）。點一下看它的詳細（LoRA 的 × 是拿掉） ──
+// 標籤分頁的頂端是搜尋與篩選（taglib.js 的 tagTools 畫）
 function drawInUse() {
   const box = $("assetInUse");
   if (!box) return;
   if (isRecipe()) { recipeInUse(box); return; }
-  if (isTags()) { tagInUse(box); return; }
+  if (isTags()) return;
   const items = (A.data[A.kind] || []).filter(isActive);
   const builtin = (A.kind === "vae" || A.kind === "te") && !active().length;
-  box.hidden = !items.length && !builtin;
-  box.replaceChildren(...(box.hidden ? [] : [
+  box.replaceChildren(
     h("span.k", {"data-i18n": "assets.inUse"}),
-    ...(builtin ? [h("div.amini", {}, h("span.mpic", {}, h("span.aglyph", {text: "—"})),
-                     h("span.mname", {"data-i18n": "gen.slot.builtin"}))] : items.map(mini))]));
+    ...(builtin ? [h("div.amini", {}, h("span.mpic", {}, h("span.aglyph", {text: "—"})), h("span.mname", {"data-i18n": "gen.slot.builtin"}))]
+      : items.length ? items.map(mini) : [h("span.dim.anone", {"data-i18n": "assets.inUseNone"})]));
   translate(box);
 }
 
@@ -416,11 +590,84 @@ function select(it, reveal = false) {
 function drawGrid() {
   if (isRecipe()) { recipeGrid($("assetGrid")); return; }
   if (isTags()) { tagGrid($("assetGrid")); return; }
+  if (A.view === "dupes") { drawDupes(); return; }
   const grid = $("assetGrid");
   const list = visible();
   const extra = A.kind === "vae" || A.kind === "te" ? [builtinCard()] : [];
   grid.replaceChildren(...extra, ...list.map(card));
-  if (!list.length) grid.append(h("p.dim.aempty", {text: t(A.q || A.fav || A.folder ? "assets.noMatch" : "assets.empty")}));
+  if (!list.length) grid.append(h("p.dim.aempty", {text: t(A.q || A.fav || A.folders.length || A.tags.length || A.idle ? "assets.noMatch" : "assets.empty")}));
+  translate(grid);
+}
+
+// ── 重複的檔案（ASSETS_PLAN 的 D；使用者 2026-11-28 決定可以丟進資源回收筒）──
+// 內容一樣的分組列出，勾要丟的（每組至少留一個），按兩次丟進資源回收筒（連同預覽圖等資料檔，server/assets.trash_duplicates）。
+// 同名但內容不同的另外列（CoCo 用檔名認，會當成同一個），只能在資料夾中顯示。比對在伺服器做：大小一樣、頭尾一樣才算整檔雜湊值
+const fmtSize = b => (b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(2)} GB` : b >= 2 ** 20 ? `${Math.round(b / 2 ** 20)} MB`
+  : `${Math.max(1, Math.round(b / 1024))} KB`);
+const fmtWhen = s => new Date(s * 1000).toLocaleDateString(lang(), {dateStyle: "medium"});
+
+async function drawDupes() {
+  const grid = $("assetGrid"), kind = A.kind;
+  grid.replaceChildren(h("div.adupes", {}, h("p.dim", {"data-i18n": "assets.dupesLoading"})));
+  translate(grid);
+  const d = await post("/api/assets/dupes", {kind}).catch(e => ({error: e.message}));
+  if (A.view !== "dupes" || A.kind !== kind) return;
+  A.dupeSel = new Set();
+  const box = h("div.adupes");
+  // 「回到全部」放在標題旁邊：右上角是資源庫的 ⧉、× 鈕（.acorner），放右邊會被蓋住
+  const head = h("div.vsh", {}, h("h3", {"data-i18n": "assets.dupesTitle"}),
+    h("button.mini", {type: "button", "data-i18n": "assets.dupesBack", on: {click: () => { A.view = ""; drawTools(); drawGrid(); }}}));
+  if (d.error) {
+    box.replaceChildren(head, h("p.hint", {text: d.error}));
+    grid.replaceChildren(box);
+    translate(grid);
+    return;
+  }
+  const msg = h("p.hint", {role: "status", text: A.dupeMsg});
+  const trash = h("button.pill.danger", {type: "button"});
+  let armed = false;
+  const keepsOne = () => d.same.every(g => g.files.some(f => !A.dupeSel.has(f.path)));
+  const paint = () => {
+    armed = false;
+    const n = A.dupeSel.size;
+    trash.textContent = t("assets.dupesTrash", {n});
+    trash.disabled = !n || !keepsOne();
+    msg.textContent = n && !keepsOne() ? t("assets.dupesKeepOne") : A.dupeMsg;
+  };
+  trash.addEventListener("click", async () => {
+    if (!armed) { armed = true; trash.textContent = t("assets.dupesTrashSure", {n: A.dupeSel.size}); return; }
+    trash.disabled = true;
+    const r = await post("/api/assets/trash", {kind, paths: [...A.dupeSel]}).catch(e => ({error: e.message}));
+    if (r.error) { A.dupeMsg = r.error; paint(); trash.disabled = false; return; }
+    A.dupeMsg = [r.trashed.length ? t("assets.dupesDone", {n: r.trashed.length}) : "",
+                 r.skipped.length ? t("assets.dupesSkipped", {n: r.skipped.length}) : ""].filter(Boolean).join(" ");
+    const fresh = await get(`/api/assets?kind=${kind}`).catch(() => null);
+    if (fresh?.items) A.data[kind] = fresh.items;
+    drawTabs();
+    if (A.view === "dupes" && A.kind === kind) drawDupes();
+  });
+  const row = (f, pick) => h("div.adrow", {},
+    pick ? h("input", {type: "checkbox", "aria-label": f.name, on: {change: e => {
+      if (e.target.checked) A.dupeSel.add(f.path); else A.dupeSel.delete(f.path);
+      paint();
+    }}}) : null,
+    h("div.adname", {}, h("b", {text: f.name}), h("span.dim.small", {text: [f.root, f.rel].filter(Boolean).join("\\"), title: f.path})),
+    h("span.dim.small", {text: f.uses ? t("assets.uses", {n: f.uses.toLocaleString(lang())}) : ""}),
+    h("span.dim.small", {text: f.last ? t("assets.lastUsed", {when: fmtWhen(f.last)}) : t("assets.idle.never")}),
+    h("button.mini", {type: "button", "data-i18n": "lib.reveal", on: {click: () => post("/api/assets/reveal", {kind, path: f.path}).catch(() => {})}}));
+  box.replaceChildren(...[
+    head,
+    !d.same.length && !d.names.length ? h("p.dim", {"data-i18n": "assets.dupesNone"}) : null,
+    d.same.length ? h("p.hint", {"data-i18n": "assets.dupesHint"}) : null,
+    ...d.same.map(g => h("section.adgroup", {}, h("h4", {text: t("assets.dupesSame", {n: g.files.length, size: fmtSize(g.size)})}),
+      ...g.files.map(f => row(f, true)))),
+    d.same.length ? h("div.vacts", {}, trash) : null,
+    msg,
+    d.names.length ? h("section.adgroup", {}, h("h4", {"data-i18n": "assets.dupesNames"}), h("p.hint", {"data-i18n": "assets.dupesNamesHint"}),
+      ...d.names.flatMap((g, i) => [i ? h("hr.adsep") : null, ...g.map(f => row(f, false))].filter(Boolean))) : null,
+  ].filter(Boolean));
+  paint();
+  grid.replaceChildren(box);
   translate(grid);
 }
 
@@ -431,7 +678,7 @@ async function use(it) {
   try {
     if (kind === "lora") {
       const on = isActive(it);
-      setPromptText(on ? removeLora(s.PROMPT, it.name) : addLora(s.PROMPT, it.name, 1));
+      setPromptText(on ? removeLora(s.PROMPT, it.name) : addLora(s.PROMPT, it.name, it.weight ?? 1));   // 建議權重（沒填是 1）
       if (!on) touch(it);
     } else if (kind === "embedding") {
       // 用了就拿掉（兩邊都拿）；沒用就加進生成台正在編輯的那一邊
@@ -461,10 +708,10 @@ function embToggle(it, side) {
   const s = genSettings();
   if (!s) return;
   if (side) {
-    setField(side, addEmb(s[side], it.name));
+    if (!embIn(s[side], it)) setField(side, addEmb(s[side], it.name));
     touch(it);
   } else {
-    for (const k of SIDES) if (hasEmb(s[k], it.name)) setField(k, removeEmb(s[k], it.name));
+    for (const k of SIDES) if (embIn(s[k], it)) setField(k, embOut(s[k], it));
   }
   drawTools();
   drawAll();
@@ -515,10 +762,8 @@ function drawDetail() {
                                            post("/api/assets/meta", {kind, name, note: it.note}, {keepalive: true}).catch(() => {}));
                                        }}});
   const prompt = genSettings()?.PROMPT || "";
+  // 詳細欄不放大圖（使用者 2026-11-29：內容多時圖被擠扁、「更換封面」鈕也看不到；牆上的卡片就是封面），封面在動作列換
   box.replaceChildren(...[
-    h("div.adpic", {}, picOf(it, true),
-      h("button.pill.acovbtn", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "assets.cover",
-                                on: {click: e => openPop("popCover", e.currentTarget, () => coverPop(it))}})),
     h("h3.title", {text: it.name}),
     h("p.dim.apath", {text: it.path}),
     h("div.ameta", {},
@@ -531,7 +776,7 @@ function drawDetail() {
           const here = embSides(it).includes(k);
           return h(`button.pill${k === "PROMPT" ? ".primary" : ""}`, {type: "button", on: {click: () => {
             const s = genSettings();
-            if (here) { setField(k, removeEmb(s[k], it.name)); drawAll(); } else embToggle(it, k);
+            if (here) { setField(k, embOut(s[k], it)); drawAll(); } else embToggle(it, k);
           }}}, t(here ? `assets.emb.remove.${k}` : `assets.emb.add.${k}`));
         })
         : h("button.pill.primary", {type: "button", on: {click: () => use(it)}},
@@ -541,14 +786,203 @@ function drawDetail() {
       (A.kind === "lora" || A.kind === "model") && it.uses
         ? h("button.pill", {type: "button", on: {click: () => { closeAssets(); showInLibrary(A.kind, it.key); }}},
             t("assets.seeImages", {n: it.uses.toLocaleString(lang())}))
-        : null),
+        : null,
+      h("button.pill", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "assets.cover",
+                        on: {click: e => openPop("popCover", e.currentTarget, () => coverPop(it))}})),
+    tagSection(it),
+    A.kind === "lora" ? weightSection(it) : null,
     trigSection(it, prompt),
     A.kind === "model" ? presetSection(it) : null,
     h("section.vsec", {}, h("h3", {"data-i18n": "assets.note"}), noteBox),
+    CV_KINDS.includes(A.kind) && !it.civitai ? civitaiLookup(it) : it.civitai ? civitaiSection(it) : null,
     kindSection(it),
     it.last ? h("p.dim.small", {text: t("assets.lastUsed", {when: new Date(it.last * 1000).toLocaleString(lang(), {dateStyle: "medium", timeStyle: "short"})})}) : null,
   ].filter(Boolean));
   translate(box);
+}
+
+// ── 自訂標籤（docs/ASSETS_PLAN.md 的 A）：打字按 Enter 加（自動完成各分頁用過的），✕ 拿掉；記在 asset_notes ──
+async function saveTags(it, tags) {
+  const kind = A.kind;
+  const d = await post("/api/assets/meta", {kind, name: it.name, tags}).catch(e => ({error: e.message}));
+  if (d.error) return false;
+  it.tags = d.meta?.tags || [];
+  if (d.allTags) A.allTags = d.allTags;
+  drawTools();
+  drawGrid();
+  if (A.sel === it) drawDetail();
+  return true;
+}
+
+function tagSection(it) {
+  const tags = it.tags || [];
+  const listId = "assetTagList";
+  const input = h("input.find.atagin", {type: "text", list: listId, spellcheck: "false", "data-i18n-placeholder": "assets.tagAddPh",
+                                        "data-i18n-aria": "assets.tagAddPh",
+                                        on: {keydown: e => {
+                                          if (e.key !== "Enter" || e.isComposing) return;
+                                          e.preventDefault();
+                                          const v = e.target.value.trim();
+                                          if (v && !tags.some(x => low(x) === low(v))) saveTags(it, [...tags, v]);
+                                        }}});
+  return h("section.vsec.atagsec", {},
+    h("h3", {"data-i18n": "assets.tags"}),
+    tags.length ? h("div.atrig", {}, tags.map(x => h("span.echip", {},
+      h("span", {text: x}),
+      h("button.mini", {type: "button", "aria-label": t("assets.tagRemove"), title: t("assets.tagRemove"),
+                        on: {click: () => saveTags(it, tags.filter(y => y !== x))}}, "✕")))) : null,
+    input,
+    h("datalist", {id: listId}, A.allTags.filter(x => !tags.some(y => low(y) === low(x.name))).map(x => h("option", {value: x.name}))));
+}
+
+// ── 建議權重（只有 LoRA，ASSETS_PLAN 的 B）：點卡片加進提示詞時用這個權重；空白＝1 ──
+function weightSection(it) {
+  const msg = h("p.hint", {role: "status"});
+  const input = h("input.find.aweightin", {type: "number", step: "0.05", min: "-2", max: "3", placeholder: "1",
+                                           value: it.weight ?? "", "data-i18n-aria": "assets.weightSuggest",
+                                           on: {input: e => {
+                                             const v = e.target.value, kind = A.kind, name = it.name;
+                                             later.put(`weight:${kind}:${name}`, async () => {
+                                               const d = await post("/api/assets/meta", {kind, name, weight: v}, {keepalive: true})
+                                                 .catch(err => ({error: err.message}));
+                                               msg.textContent = d.error || "";
+                                               if (!d.error) it.weight = d.meta?.weight ?? null;
+                                             });
+                                           }}});
+  const [btn, hint] = info("assets.weightSuggestHint");
+  return h("section.vsec", {}, h("h3", {}, t("assets.weightSuggest"), btn), hint, input, msg);
+}
+
+// ── Civitai 的資料（ASSETS_PLAN 的 F1）：StabilityMatrix 放在旁邊的 .cm-info.json，不用連網。
+// Civitai 的標籤跟自訂標籤分開，點一下加進自訂標籤（使用者 2026-11-28 決定）──
+function civitaiSection(it) {
+  const cv = it.civitai;
+  const mine = (it.tags || []).map(low);
+  return h("section.vsec.acivitai", {},
+    h("div.vsh", {}, h("h3", {"data-i18n": "assets.civitai"}), h("span.sp"),
+      cv.url ? h("a.mini", {href: cv.url, target: "_blank", rel: "noopener noreferrer", "data-i18n": "assets.civitaiOpen"}) : null),
+    cv.name ? h("p", {}, h("b", {text: cv.name}), cv.version ? h("span.dim", {text: ` · ${cv.version}`}) : null) : null,
+    h("div.ameta", {},
+      cv.base ? h("span", {text: t("assets.civitaiBase", {name: cv.base})}) : null,
+      cv.author ? h("span", {text: t("assets.civitaiBy", {name: cv.author})}) : null),
+    cv.tags.length ? h("div.atrig", {}, cv.tags.map(x => h("button.chip", {
+      type: "button", title: t("assets.civitaiTagHint"), "aria-pressed": String(mine.includes(low(x))),
+      on: {click: () => { if (!mine.includes(low(x))) saveTags(it, [...(it.tags || []), x]); }}}, x))) : null,
+    cv.desc ? h("details.adesc", {}, h("summary", {"data-i18n": "assets.civitaiDesc"}), h("p.small", {text: cv.desc})) : null,
+    cv.src === "api" ? cvAgainRow(it) : null);
+}
+
+// ── 到 Civitai 查詢（ASSETS_PLAN 的 F2，server/civitai.py；使用者 2026-11-28：按了才查、用自己的 API 金鑰、預覽圖不下載）──
+// 只送檔案的 SHA256；查到的記在 CoCo 自己的檔（不寫進模型資料夾）。查完重抓這一頁（觸發詞、搜尋都跟著用查到的）
+async function cvLookup(it, btn, msg, label) {
+  const kind = A.kind, path = it.path;
+  btn.disabled = true;
+  btn.textContent = t("assets.civitaiLooking");
+  const d = await post("/api/assets/civitai", {kind, path}).catch(e => ({error: e.message}));
+  if (d.error) {
+    msg.textContent = d.error;
+    btn.disabled = false;
+    btn.textContent = t(label);
+    return;
+  }
+  const fresh = await get(`/api/assets?kind=${kind}`).catch(() => null);
+  if (fresh?.items) A.data[kind] = fresh.items;
+  if (A.kind !== kind) return;
+  A.sel = (A.data[kind] || []).find(x => x.path === path) || A.sel;
+  drawTools();
+  drawGrid();
+  drawDetail();
+}
+
+function civitaiLookup(it) {
+  const msg = h("p.hint", {role: "status"});
+  const label = it.cvMiss ? "assets.civitaiAgain" : "assets.civitaiLookup";
+  const btn = h("button.mini", {type: "button", disabled: !A.civitaiKey, "data-i18n": label});
+  btn.addEventListener("click", () => cvLookup(it, btn, msg, label));
+  const [ib, ih] = info("assets.civitaiLookHint");
+  return h("section.vsec.acivitai", {},
+    h("div.vsh", {}, h("h3", {}, t("assets.civitai"), ib), h("span.sp"), btn),
+    ih,
+    h("p.dim.small", {text: it.cvMiss ? t("assets.civitaiMiss", {when: fmtWhen(it.cvAt)}) : t("assets.civitaiNone")}),
+    A.civitaiKey ? null : h("p.hint", {"data-i18n": "assets.civitaiNoKey"}),
+    msg);
+}
+
+// 從 Civitai 查到的：查詢的時間與「再查一次」（StabilityMatrix 的資料不用查）
+function cvAgainRow(it) {
+  const msg = h("p.hint", {role: "status"});
+  const btn = h("button.mini", {type: "button", disabled: !A.civitaiKey, "data-i18n": "assets.civitaiAgain"});
+  btn.addEventListener("click", () => cvLookup(it, btn, msg, "assets.civitaiAgain"));
+  return h("div", {},
+    h("div.vsh", {}, h("span.dim.small", {text: t("assets.civitaiFrom", {when: fmtWhen(it.cvAt)})}), h("span.sp"), btn), msg);
+}
+
+// ── 從 Civitai 查詢這一頁所有沒有資料的：第一次按先說要查幾個，再按一次才在背景查（一個一個查，可以停止）──
+function cvBatch() {
+  if (!CV_KINDS.includes(A.kind)) return null;
+  const job = A.cvJob;
+  const mine = !!job?.running && job.kind === A.kind;
+  const n = (A.data[A.kind] || []).filter(it => !it.civitai && !it.cvMiss).length;
+  const msg = A.cvMsgKind === A.kind ? A.cvMsg : "";
+  if (!mine && !n && !msg) return null;
+  const box = h("div.acvb");
+  if (mine) {
+    box.append(h("span.dim.small", {role: "status", text: t("assets.civitaiBatchRun", {done: job.done, total: job.total})}),
+      h("button.mini", {type: "button", "data-i18n": "assets.civitaiBatchStop",
+                        on: {click: () => post("/api/assets/civitai/stop", {}).catch(() => {})}}));
+  } else if (n) {
+    box.append(h("button.chip", {type: "button", on: {click: cvBatchClick}},
+      A.cvArmed ? t("assets.civitaiBatchSure", {n: A.cvArmed}) : t("assets.civitaiBatch")));
+  }
+  if (msg) box.append(h("p.hint", {role: "status", text: msg}));
+  return box;
+}
+
+const cvSay = (kind, text) => { A.cvMsg = text; A.cvMsgKind = kind; };
+
+async function cvBatchClick() {
+  const kind = A.kind;
+  if (!A.civitaiKey) { cvSay(kind, t("assets.civitaiNoKey")); drawTools(); return; }
+  if (!A.cvArmed) {
+    const d = await post("/api/assets/civitai/batch", {kind}).catch(e => ({error: e.message}));
+    if (A.kind !== kind) return;
+    cvSay(kind, d.error || "");
+    A.cvArmed = d.error ? 0 : d.pending || 0;
+    drawTools();
+    return;
+  }
+  A.cvArmed = 0;
+  const d = await post("/api/assets/civitai/batch", {kind, start: true}).catch(e => ({error: e.message}));
+  cvSay(kind, d.error || "");
+  if (!d.error) A.cvJob = d;
+  drawTools();
+  if (!d.error) cvPoll();
+}
+
+function cvPoll() {
+  clearTimeout(A.cvTimer);
+  A.cvTimer = setTimeout(async () => {
+    const d = await get("/api/assets/civitai/status").catch(() => null);
+    if (!d) { cvPoll(); return; }
+    A.cvJob = d;
+    if (d.running) {
+      if (A.kind === d.kind) drawTools();
+      cvPoll();
+      return;
+    }
+    A.cvTimer = 0;
+    cvSay(d.kind, [d.done ? t("assets.civitaiBatchDone", {found: d.found, missing: d.missing}) : "",
+                   d.failed ? t("assets.civitaiBatchFailed", {n: d.failed}) : "", d.error || ""].filter(Boolean).join(" "));
+    const fresh = await get(`/api/assets?kind=${d.kind}`).catch(() => null);
+    if (fresh?.items) A.data[d.kind] = fresh.items;
+    if (A.kind !== d.kind || !isOpen()) return;
+    const keep = A.sel?.path;
+    A.sel = (keep && (A.data[A.kind] || []).find(x => x.path === keep)) || null;
+    drawTabs();
+    drawTools();
+    drawGrid();
+    drawDetail();
+  }, 1500);
 }
 
 // ── 觸發詞：點了加進提示詞；可以自己改（一行一個），改過的記在 asset_notes，模型旁的資料檔不動 ──
@@ -633,8 +1067,8 @@ function coverPop(it) {
     const d = await post("/api/assets/cover", {kind, name: it.name, ...body}).catch(e => ({error: e.message}));
     if (d.error) { msg.textContent = d.error; return; }
     it.custom = !body.clear;
-    it.cover = it.custom || !!it.sidecar;
-    it.coverv = it.custom ? String(Date.now()) : "";
+    it.cover = it.custom || !!it.sidecar || !!it.cvCover;
+    it.coverv = String(Date.now());
     closePop();
     drawAll();
   };

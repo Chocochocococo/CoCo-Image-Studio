@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-from .state import HERE, SET
+from .state import HERE, SET, res_stem
 
 from i18n import tr
 
@@ -170,17 +170,15 @@ def _find_triggers(f: Path):
     return []
 
 def resolve_lora(name):
-    """名字 → 檔案路徑。比對不分大小寫，也接受不含副檔名的寫法。"""
-    want = name.strip().replace("\\", "/").split("/")[-1].lower()
-    want_stem = want.rsplit(".", 1)[0]
+    """名字 → 檔案路徑。只認完整的檔名：不分大小寫、可以不寫副檔名、前面帶資料夾也只看檔名（跟圖庫與資源庫一樣用 res_stem，
+    style_v1.5 這種名字裡有點的照樣對得上）。找不到就回 None，生成時提醒「查無 LoRA」。
+    2026-11-28 以前找不到時會改用名字「包含」這幾個字的 LoRA（找 style 可能用到 style_v2），改了檔名後舊的提示詞會默默用到別的 LoRA，
+    使用者決定拿掉"""
+    want = res_stem(name)
     for it in res_scan("lora"):
         p = Path(it["path"])
-        if p.stem.lower() == want_stem or p.name.lower() == want:
+        if res_stem(p.name) == want:
             return str(p)
-    # 退而求其次：路徑裡任一段對得上（讓 子資料夾/名字 也能寫）
-    for it in res_scan("lora"):
-        if want_stem in Path(it["path"]).stem.lower():
-            return it["path"]
     return None
 
 
@@ -272,8 +270,8 @@ def res_scan(kind):
     return out
 
 
-def res_cover_path(kind, raw):
-    """只允許讀取設定的資源資料夾底下的檔案（加上使用者改到這一類的單檔）"""
+def res_allowed(kind, raw):
+    """設定的資源資料夾底下的檔案（加上使用者改到這一類的單檔）回傳解開的路徑，其他回 None"""
     try:
         p = Path(raw).resolve()
     except Exception:
@@ -283,10 +281,16 @@ def res_cover_path(kind, raw):
             p.relative_to(root.resolve())
         except Exception:
             continue
-        return _find_cover(p)
+        return p
     if kind_overrides().get(_real(p), (p, ""))[1] == kind:
-        return _find_cover(p)
+        return p
     return None
+
+
+def res_cover_path(kind, raw):
+    """只允許讀取設定的資源資料夾底下的檔案（加上使用者改到這一類的單檔）"""
+    p = res_allowed(kind, raw)
+    return _find_cover(p) if p else None
 
 
 def set_kind(path, kind):

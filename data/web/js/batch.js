@@ -97,7 +97,7 @@ export async function openBatch(items) {
     stop.dataset.i18n = "bt.stop";
     draw();
     const b = bset(), wm = wmset(UI), useWm = b.wm && wmReady(wm, logo), errs = [];
-    let done = 0;
+    let done = 0, white = 0;                      // white：有透明的地方、存成 JPG 鋪了白的張數
     for (const it of items) {
       if (cancel) break;
       msg.dataset.kind = "";
@@ -119,6 +119,7 @@ export async function openBatch(items) {
           dest: toLib() ? "library" : "folder", folder: UI?.efolder || "", keep_meta: UI?.ekeep !== false});
         if (d.error) throw new Error(d.error);
         done++;
+        if (d.white) white++;
       } catch (e) {
         errs.push(`${it.filename || it.id}：${e.message || e}`);
       }
@@ -126,8 +127,9 @@ export async function openBatch(items) {
     running = false;
     stop.dataset.i18n = "bt.close";
     draw();
-    msg.dataset.kind = errs.length ? "err" : "ok";
-    msg.replaceChildren(t(cancel ? "bt.stopped" : "bt.done", {n: done}), ...errs.slice(0, 5).map(x => h("span.bterr", {text: x})));
+    msg.dataset.kind = errs.length ? "err" : white ? "warn" : "ok";
+    msg.replaceChildren(t(cancel ? "bt.stopped" : "bt.done", {n: done}), ...(white ? [h("span.bterr", {text: t("bt.jpgWhite", {n: white})})] : []),
+                        ...errs.slice(0, 5).map(x => h("span.bterr", {text: x})));
   });
 
   draw();

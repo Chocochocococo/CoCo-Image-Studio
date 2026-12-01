@@ -58,6 +58,7 @@ class Worker:
         self.table = []
         self.batch = 0
         self.seq = 0         # 跨批次的連續編號，給介面顯示用
+        self.on_saved = None  # 一張生成完（路徑）：收進圖庫（server/app.py 接上 library.index_new）
         self._reader = None
         # token 計數查詢：qid → (Event, 結果)。worker 的主迴圈是串行的，
         # 生成中不讀 stdin，所以一定要有 timeout（見 ask_tokens）。
@@ -180,8 +181,14 @@ class Worker:
             prompt = extract_loras(prompt)[0]
             negative = extract_loras(negative)[0]
             dyn = bool(_DYN_SYNTAX.search(prompt or ""))
+            # Embeddings 用觸發詞寫的也要換成載入的 token 再數（跟生成時一樣，server/assets.embedding_aliases）
+            try:
+                from .assets import embedding_aliases
+                alias = embedding_aliases(f"{prompt}\n{negative}")
+            except Exception:
+                alias = {}
             if not self.send({"cmd": "tokens", "qid": qid, "model": model,
-                              "prompt": prompt, "negative": negative}):
+                              "prompt": prompt, "negative": negative, "embedding_aliases": alias}):
                 return {"ready": False, "why": tr("srv.wc.sendFail")}
             if not ev.wait(timeout):
                 return {"ready": False, "why": tr("srv.wc.busy")}
@@ -215,6 +222,14 @@ class Worker:
     def ask_tag(self, model, paths, timeout=600):
         """打標台：一批圖的 WD14 標籤（每張 [[標籤, 分類, 機率], …]）。生成中要等這批做完才輪得到"""
         return self._ask({"cmd": "tag", "model": str(model), "paths": [str(p) for p in paths]}, timeout)
+
+    def ask_rating(self, model, paths, release=False, timeout=300):
+        """圖庫的 NSFW 分級（server/nsfw.py）：一批圖每張四個分級的機率，讀不了的是 None；release＝做完馬上卸載模型"""
+        return self._ask({"cmd": "rating", "model": str(model), "paths": [str(p) for p in paths], "release": bool(release)}, timeout)
+
+    def busy(self):
+        """正在生圖（或還有排著的）：分級這類背景工作先等"""
+        return bool(self.state.get("running") or self.jobs or self.pending)
 
     def ask_caption(self, model, mmproj, paths, prompts, max_new=300, timeout=900):
         """打標台：一批圖的 JoyCaption 描述。第一次要載入約 6 秒；生成中要等這批做完才輪得到"""
@@ -296,7 +311,7 @@ class Worker:
                     self._note(line[:200])
                     continue
                 t = m.get("type")
-                if t in ("tokens", "detect", "rembg", "upscale", "embed", "cnprep", "tag", "caption"):
+                if t in ("tokens", "detect", "rembg", "upscale", "embed", "cnprep", "tag", "caption", "rating"):
                     with self.lock:
                         slot = self._tok_waits.get(m.get("qid"))
                         if slot:
@@ -321,6 +336,12 @@ class Worker:
                     for r in self.table:
                         if r["b"] == self.batch and r["i"] == m.get("id"):
                             r["step"] = r["total"]
+                    if self.on_saved:
+                        # 先收進圖庫再讓前端知道有新圖（server/library.index_new；不用每張都整個圖庫重新掃描）
+                        try:
+                            self.on_saved(m.get("path"))
+                        except Exception:
+                            pass
                     self.state["last"] = m.get("path")
                     self._next()
                 elif t == "skip":

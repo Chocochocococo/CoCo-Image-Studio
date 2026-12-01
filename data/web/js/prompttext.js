@@ -205,7 +205,9 @@ export function dropTags(prompt, phrases, exact = false) {
       return true;
     });
     if (keep.length === parts.length) { lines.push(line); continue; }
-    const text = keep.join(",").replace(/^[\s,]+/, "");
+    let text = keep.join(",").replace(/^[\s,]+/, "");
+    // 註解前面的空白照留：拿掉的是註解前那一個時，空白跟著它不見，加進去再拿掉就回不到原樣（2026-11-17）
+    if (tail && text && !/\s$/.test(text)) text += body.match(/\s*$/)[0];
     if (text.replace(/[\s,]/g, "") || tail) lines.push(text + tail);
   }
   return {prompt: lines.join("\n"), removed};
@@ -216,10 +218,86 @@ export function addTags(text, tags) {
   const s = String(text || "");
   const have = parsePrompt(s).filter(c => c.kind === "tag").map(c => plain(c.text));
   const add = [...new Set((tags || []).map(t => t.trim()).filter(t => t && !have.includes(plain(t))))];
-  if (!add.length) return s;
+  return add.length ? appendParts(s, add) : s;
+}
+
+// 一串寫法（呼叫端已經篩掉重複的）接到提示詞最後面：原本結尾的逗號照留，有好幾行時換一行再加。
+// 最後一行有註解（# 到行尾）時，接在後面會變成註解的一部分（2026-11-17 修好，以前會）：有動態語法時連標籤一起被拿掉、
+// 標籤模式也看不到。註解前面還有標籤就加在註解前面；整行都是註解就換一行再加（跟品質標籤一樣，server/presets._join），
+// 上面最後一行有標籤的行尾補逗號：有動態語法時後端拿掉註解、換行變空白（core/template.tidy），沒有逗號會跟上一行黏在一起
+export function appendParts(text, parts) {
+  const s = String(text || "");
+  if (!parts?.length) return s;
+  const add = parts.join(", ");
+  const lines = s.replace(/\s+$/, "").split("\n");
+  const last = lines[lines.length - 1], at = commentAt(last);
+  if (at >= 0) {
+    const body = l => { const k = commentAt(l); return k < 0 ? l : l.slice(0, k); };
+    const real = l => body(l).replace(/[\s,]/g, "") !== "";               // 這行有標籤（註解、逗號、空白不算）
+    if (real(last)) {
+      const core = body(last).replace(/[\s,]+$/, "");
+      const gap = body(last).slice(core.length).replace(/,/g, "") || " ";  // 註解前原本的空白
+      lines[lines.length - 1] = `${core}, ${add}${gap}${last.slice(at)}`;
+      return lines.join("\n");
+    }
+    let i = lines.length - 1;
+    while (i >= 0 && !real(lines[i])) i--;
+    if (i >= 0 && !/,\s*$/.test(body(lines[i]))) {
+      const b = body(lines[i]), core = b.replace(/\s+$/, "");
+      lines[i] = `${core},${b.slice(core.length)}${lines[i].slice(b.length)}`;
+    }
+    return `${lines.join("\n")}\n${add}`;
+  }
   const trail = /,\s*$/.test(s);
   const base = s.replace(/[\s,]*$/, "");
-  return `${base}${base ? (/\n/.test(base) ? ",\n" : ", ") : ""}${add.join(", ")}${trail ? "," : ""}`;
+  return `${base}${base ? (/\n/.test(base) ? ",\n" : ", ") : ""}${add}${trail ? "," : ""}`;
+}
+
+// 隨機的「取代上次隨機的」（使用者要求 2026-11-16：以前整段提示詞都換掉，自己寫的也不見了）：
+// old 是上次隨機加進來的標籤，只換掉還在提示詞裡的那幾個（權重改過的也算），新的放在原本第一個的位置；
+// 其他的（自己寫的標籤、換行、註解、逗號後面有沒有空白）原封不動。一個都找不到（還沒加過、已經自己刪掉）
+// 就加到最後面，跟「加到提示詞後面」一樣。已經有的不重複加。
+// 回傳 {prompt, added: [實際加進去的], removed: [換掉的（原本的寫法）]}
+export function swapTags(prompt, old, tags) {
+  const s = String(prompt || "");
+  // 比對用的寫法：一般標籤看名字（權重不算）；其他的（內建庫裡 | | 這種顏文字標籤會被當成動態語法）看整段寫法，跟 hasTag 一樣
+  const keyOf = x => { const c = parseChip(x); return plain(c.kind === "tag" ? c.text : x); };
+  const gone = (old || []).map(keyOf).filter(Boolean);
+  const want = [];
+  for (const x of (tags || []).map(v => String(v).trim()).filter(Boolean)) if (!want.some(w => keyOf(w) === keyOf(x))) want.push(x);
+  const fresh = text => {
+    const have = parsePrompt(text).map(c => plain(c.kind === "tag" ? c.text : chipText(c)));
+    return want.filter(x => !have.includes(keyOf(x)));
+  };
+  const MARK = "\u0000";                 // 第一個換掉的那段：新的放這裡
+  const removed = [], lines = [];
+  for (const line of s.split(/\r?\n/)) {
+    const at = commentAt(line);
+    const body = at < 0 ? line : line.slice(0, at), tail = at < 0 ? "" : line.slice(at);
+    const parts = rawParts(body), keep = [];
+    for (const p of parts) {
+      const c = p.trim() ? parseChip(p) : null;
+      if (c && gone.includes(plain(c.kind === "tag" ? c.text : p))) {
+        if (!removed.length) keep.push(p.match(/^\s*/)[0] + MARK + p.match(/\s*$/)[0]);     // 前後的空白照留
+        removed.push(p.trim());
+        continue;
+      }
+      keep.push(p);
+    }
+    if (keep.length === parts.length && !keep.some(p => p.includes(MARK))) { lines.push(line); continue; }
+    let text = keep.join(",").replace(/^[\s,]+/, "");
+    if (tail && text && !/\s$/.test(text)) text += body.match(/\s*$/)[0];    // 註解前面的空白照留
+    if (text.replace(/[\s,]/g, "") || tail) lines.push(text + tail);
+  }
+  if (!removed.length) {
+    const added = fresh(s);
+    return {prompt: addTags(s, added), added, removed};
+  }
+  const out = lines.join("\n");
+  const added = fresh(out.replace(MARK, ""));
+  // 新的都已經在別的地方了：只拿掉舊的（照「再點一次拿掉」的拿法，那一段連逗號一起拿掉）
+  if (!added.length) return {prompt: dropTags(s, gone, true).prompt, added, removed};
+  return {prompt: out.replace(MARK, added.join(", ")), added, removed};
 }
 
 // 提示詞裡有沒有這個標籤（整個標籤相同、不管權重；LoRA 這類照整段寫法比）

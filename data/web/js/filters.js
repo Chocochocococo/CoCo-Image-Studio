@@ -6,18 +6,38 @@ import {get} from "./api.js";
 import {$, h} from "./dom.js";
 import {lang, t, translate} from "./i18n.js";
 import {closePop, openPop, openedPop} from "./pop.js";
-import {LORA_MODES, MULTI, RATINGS, activeOf, blank, countOf, nowSec, queryOf} from "./filterq.js";
+import {LISTED, LORA_MODES, MULTI, NSFW_LEVELS, RATINGS, activeOf, blank, countOf, nowSec, queryOf} from "./filterq.js";
+import {dirTree, indexTree} from "./dirtree.js";
 
 export const lastPart = p => String(p).replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+// 資料夾樹（server/library.lib_facets 的 folders；使用者 2026-11-28：來源與資料夾合成一棵樹）。
+// 最上層是圖庫資料夾與 Eagle 檔案庫（lib）；Eagle 的資料夾標了 eagle（檔案庫名稱），沒放進資料夾的標了 bare
+// 樹上與搜尋結果裡的名字：Eagle 檔案庫寫「Eagle：檔案庫」，沒放進資料夾的寫「未分類」
+const dirLabel = n => (n.lib ? t("lib.eagleRoot", {name: n.name}) : n.bare ? t("lib.eagleBare") : n.name);
+let FOLDERS = new Map();      // v → {node, up: [上層的 v…], trail: [上層的節點…]}（dirtree.indexTree）
+// 篩選鈕上的字：硬碟上的資料夾寫名字；Eagle 的寫「Eagle：上層 / 這層」（照 Eagle 裡的路徑）、檔案庫寫「Eagle：檔案庫」
+function dirChip(it) {
+  const n = it.node;
+  if (!n.eagle || n.lib) return dirLabel(n);
+  const inLib = [...it.trail.filter(x => x.eagle && !x.lib), n];
+  return t("lib.eagleFolder", {name: n.bare ? t("lib.eagleBare") : inLib.map(x => x.name).join(" / ")});
+}
 const SORTS = ["new", "old", "rating", "name"];
 const starText = v => (v === "0" ? t("lib.rating.0") : "★".repeat(Number(v)));
+const nsfwText = v => (v === "u" ? t("lib.nsfwU") : t(`nsfw.lv.${v}`));
+// 可以清成空的（複選的、選項固定的）
+const listy = kind => MULTI.includes(kind) || LISTED.includes(kind);
 
-// 篩選清單（來源、模型、LoRA、資料夾，各附張數）兩份共用。圖庫有變就丟掉，下次要用時重抓；同時要的只抓一次
+// 篩選清單（模型、LoRA、資料夾樹，各附張數）兩份共用。圖庫有變就丟掉，下次要用時重抓；同時要的只抓一次
 let FACETS = null, facetsReq = null;
 export const facets = () => FACETS;
 export function dropFacets() { FACETS = null; }
 export function loadFacets() {
-  facetsReq ??= get("/api/lib/facets").then(d => { FACETS = d; return d; }).finally(() => { facetsReq = null; });
+  facetsReq ??= get("/api/lib/facets").then(d => {
+    FACETS = d;
+    FOLDERS = indexTree(d.folders || []);
+    return d;
+  }).finally(() => { facetsReq = null; });
   return facetsReq;
 }
 
@@ -63,12 +83,15 @@ export class Filters {
   }
 
   nameOf(kind, v) {
-    if (kind === "folder" || kind === "root") return lastPart(v);
+    if (kind === "folder") {
+      const it = FOLDERS.get(v);
+      return it ? dirChip(it) : lastPart(v);
+    }
     const x = (FACETS?.[`${kind}s`] || []).find(i => i.v === v);
     return x?.name || lastPart(v);
   }
 
-  isSet(kind) { return MULTI.includes(kind) || kind === "rating" ? this.f[kind].length > 0 : false; }
+  isSet(kind) { return listy(kind) ? this.f[kind].length > 0 : false; }
 
   // back：收成小視窗時，清單最上面的「‹ 篩選」
   pickPop(kind, back = null) {
@@ -105,6 +128,16 @@ export class Filters {
       box];
   }
 
+  // 資料夾：可以收合的樹（使用者 2026-11-28；畫法在 dirtree.js，跟資源庫共用）。最上層照設定的順序，底下照名字排（伺服器排好），
+  // 張數含子資料夾，選了連子資料夾一起。展開的狀態這一份篩選記著
+  folderPop(back = null) {
+    this.openDirs ??= new Set();
+    const [find, box] = dirTree({tops: FACETS?.folders || [], index: FOLDERS, label: dirLabel, open: this.openDirs,
+                                 chosen: () => this.f.folder,
+                                 choose: list => { this.f.folder = list; this.updateChips(); this.restart(); }});
+    return [h("div.hd", {}, back, h("h3.title", {"data-i18n": "lib.folder"}), h("span.dim", {"data-i18n": "lib.folderHint"})), find, box];
+  }
+
   ratingPop(back = null) {
     return [
       h("div.hd", {}, back, h("h3.title", {"data-i18n": "lib.rating"}), h("span.dim", {"data-i18n": "lib.multiHint"})),
@@ -113,6 +146,14 @@ export class Filters {
         on: {click: e => this.toggle("rating", v, e.currentTarget)}},
         v === "0" ? h("span", {"data-i18n": "lib.rating.0"})
           : h("span.st", {}, "★".repeat(Number(v)), h("i", {text: "★".repeat(5 - Number(v))})))))];
+  }
+
+  nsfwPop(back = null) {
+    return [
+      h("div.hd", {}, back, h("h3.title", {"data-i18n": "lib.nsfw"}), h("span.dim", {"data-i18n": "lib.multiHint"})),
+      h("div.plist", {}, NSFW_LEVELS.map(v => h("button", {
+        type: "button", "aria-pressed": String(this.f.nsfw.includes(v)), title: v === "u" ? t("lib.nsfwUHint") : null,
+        on: {click: e => this.toggle("nsfw", v, e.currentTarget)}}, h("span", {text: nsfwText(v)}))))];
   }
 
   listPop(title, key, values, labelPrefix) {
@@ -132,6 +173,10 @@ export class Filters {
       const on = RATINGS.filter(v => f.rating.includes(v));           // 照星級高到低排，不照點的順序
       return on.length ? `${head}${on.map(starText).join("、")}` : none;
     }
+    if (kind === "nsfw") {
+      const on = NSFW_LEVELS.filter(v => f.nsfw.includes(v));
+      return on.length ? `${head}${on.map(nsfwText).join("、")}` : none;
+    }
     if (kind === "sort") return `${t(label)}：${t(`lib.sort.${f.sort}`)}`;
     const vals = f[kind];
     if (!vals.length) return none;
@@ -148,7 +193,7 @@ export class Filters {
                         on: {click: e => this.openPick(kind, e.currentTarget)}},
         this.chipText(kind, label, bare)),
       kind !== "sort" ? h("button.x", {type: "button", "data-i18n-aria": "lib.clearOne", hidden: !set,
-                                       on: {click: () => this.set({[kind]: MULTI.includes(kind) || kind === "rating" ? [] : ""})}}, "✕") : null);
+                                       on: {click: () => this.set({[kind]: listy(kind) ? [] : ""})}}, "✕") : null);
   }
 
   // 勾選的小視窗。收成小視窗時：清單換掉篩選的小視窗、貼在同一顆「篩選」鈕下面，最上面「‹ 篩選」回去
@@ -164,6 +209,8 @@ export class Filters {
                                "‹ ", h("span", {"data-i18n": "lib.filters"})) : null;
     const id = `pop-${this.id}-${kind}`;
     openPop(id, anchor, () => (kind === "rating" ? this.ratingPop(back)
+      : kind === "nsfw" ? this.nsfwPop(back)
+      : kind === "folder" ? this.folderPop(back)
       : kind === "sort" ? this.listPop("lib.sort", "sort", SORTS, "lib.sort")
       : this.pickPop(kind, back)));
     if (this.menu) openedPop(id)?.querySelector(".find")?.focus();   // 開清單多半是要找名字，不是要按「‹ 篩選」
@@ -201,7 +248,7 @@ export class Filters {
   summary() {
     const f = this.f;
     return [f.q ? `${t("lib.searchShort")}：${f.q}` : null,
-            ...[...MULTI, "rating"].filter(k => this.isSet(k)).map(k => this.chipText(k, `lib.${k}`))]
+            ...[...MULTI, ...LISTED].filter(k => this.isSet(k)).map(k => this.chipText(k, `lib.${k}`))]
       .filter(Boolean).join("\n");
   }
 
@@ -246,7 +293,8 @@ export class Filters {
     if (this.menu) { this.updateChips(); return; }
     const row = $(`${this.id}Filters`);
     if (!row) return;
-    row.replaceChildren(...this.build(this));
+    // build 回傳的陣列可能有 null（例如圖庫沒開 NSFW 模糊時沒有分級鈕）；replaceChildren 會把 null 變成文字「null」，h() 才會跳過
+    row.replaceChildren(...this.build(this).flat().filter(x => x != null && x !== false));
     translate(row);
   }
 }

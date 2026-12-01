@@ -4,7 +4,6 @@
 import {get, post} from "./api.js";
 import {$, h} from "./dom.js";
 import {lang, t, translate} from "./i18n.js";
-import {info} from "./hint.js";
 import {closePop, openPop} from "./pop.js";
 import {MANY, addToCompare, openCompare, openSlider} from "./compare.js";
 import {openRefine} from "./refine.js";
@@ -14,18 +13,28 @@ import {openCollage} from "./collage.js";
 import {openRefineBatch} from "./refinebatch.js";
 import {openExplore} from "./explore.js";
 import {openDataset} from "./dataset.js";
+import {datasetDialog} from "./dspick.js";
 import {openTrash} from "./trash.js";
-import {pickFolder} from "./setup.js";
+import {ailogButton} from "./ailog.js";
 import {openViewer} from "./viewer.js";
 import {Wall} from "./wall.js";
 import {Filters, dropFacets, facets, lastPart, loadFacets as fetchFacets} from "./filters.js";
 import {movePop, moveText, removeFiles, trashClick, trashLabel, trashText} from "./fileacts.js";
+import {nsfwMode, onNsfw, setLevel} from "./nsfw.js";
 
 // tw：動作列現在作用在哪道牆（圖庫空間的，或工作室右側的）。兩個畫面不會同時存在，
 // 所以動作列、訊息欄沿用同一組 id（#tray、#trayMsg、#libNote），只要記住是哪道牆在選
 const L = {wall: null, tw: null, ui: null, msgTimer: null, noteTimer: null, stale: false};
 // 圖庫空間的篩選列（filters.js；工作室的牆有自己的一份，main.js）
 const LF = new Filters({id: "lib", build: libraryRow});
+// 設定開關模糊：篩選列的「分級」跟著出現或拿掉；關掉時分級的篩選一起清掉（不然看不出為什麼少了圖）
+let lastNsfwMode = null;
+onNsfw(st => {
+  if (st.mode === lastNsfwMode) return;
+  lastNsfwMode = st.mode;
+  if (st.mode === "off" && LF.f.nsfw.length) LF.set({nsfw: []});
+  else LF.draw();
+});
 
 // 圖庫空間的排法與大小存在 ui 偏好的 order / colw（沿用舊介面圖庫分頁的鍵名）
 export const LIBRARY_SIZES = [["s", 200], ["m", 260], ["l", 340], ["x", 440]];
@@ -92,24 +101,17 @@ export function searchBox() {
 }
 
 // ── 篩選列 ──
-// 圖庫空間的篩選列：來源、模型、LoRA、資料夾、評分、勝出、方向、清除，右邊排序
+// 圖庫空間的篩選列：資料夾、模型、LoRA、評分、勝出、方向、清除，右邊排序。
+// 以前最前面是一排「來源」（每個圖庫資料夾一顆），資料夾越加越多就擠爆，併進資料夾樹的最上層（使用者 2026-11-28）
 function libraryRow(F) {
-  const fc = facets(), roots = fc?.roots || [];
+  const fc = facets();
   const f = F.f;
   return [
-    h("div.seg.src", {role: "group", "data-i18n-aria": "lib.source", "data-i18n-title": "lib.multiHint"},
-      h("button", {type: "button", "aria-pressed": String(!f.root.length), on: {click: () => F.set({root: []})}},
-        t("lib.all"), fc ? h("span.c.mono", {text: fc.total.toLocaleString(lang())}) : null),
-      roots.map(r => h("button", {type: "button", "aria-pressed": String(f.root.includes(r.v)), title: r.v,
-                                   on: {click: () => {
-                                     const next = f.root.includes(r.v) ? f.root.filter(x => x !== r.v) : [...f.root, r.v];
-                                     F.set({root: next});
-                                   }}},
-        lastPart(r.v), h("span.c.mono", {text: r.c.toLocaleString(lang())})))),
+    F.dropChip("folder", "lib.folder"),
     F.dropChip("model", "lib.model"),
     F.dropChip("lora", "lib.lora"),
-    F.dropChip("folder", "lib.folder"),
     F.dropChip("rating", "lib.rating"),
+    nsfwMode() !== "off" ? F.dropChip("nsfw", "lib.nsfw") : null,     // 分級：設定開了模糊才有（使用者要求 2026-11-25）
     h("button.wintog", {type: "button", "aria-pressed": String(!!f.win),
                              on: {click: () => F.set({win: !f.win})}},
       t("lib.winners"), fc ? h("span.c.mono", {text: String(fc.winners ?? 0)}) : null),
@@ -141,8 +143,12 @@ function drawTray(sel, wall = L.wall) {
   if (!tray) return;
   tray.hidden = !sel.length;
   if (!sel.length) return;
-  const trashBtn = h("button.b.danger", {type: "button", id: "btnTrash", "data-i18n": trashLabel(),
-                                           on: {click: e => trashClick(e.currentTarget, L.tw.sel.slice(), runTrash)}});
+  // 選的全是 Eagle 檔案庫的圖：搬移只能複製；丟回收桶交給 Eagle 丟進它自己的垃圾桶（使用者要求 2026-11-25，server/eagle.trash_items）。
+  // 混著選的照常按：CoCo 的進圖庫回收桶（或刪除），Eagle 的那幾張進 Eagle 的垃圾桶
+  const eagleOnly = sel.every(it => it.eagle);
+  const trashBtn = h("button.b.danger", {type: "button", id: "btnTrash", "data-i18n": eagleOnly ? "lib.trashEagle" : trashLabel(),
+                                         "data-i18n-title": eagleOnly ? "lib.trashEagleHint" : "lib.trashKey",
+                                         on: {click: e => trashClick(e.currentTarget, L.tw.sel.slice(), runTrash, {eagle: eagleOnly})}});
   tray.replaceChildren(...[
     h("div.ths", {}, sel.slice(0, 3).map(it => h("img", {src: `/api/thumb?id=${it.id}&v=${encodeURIComponent(it.v)}`, alt: ""}))),
     h("span.txt", {text: t("lib.selected", {n: sel.length})}),
@@ -180,8 +186,11 @@ function drawTray(sel, wall = L.wall) {
     h("button.b", {type: "button", "aria-haspopup": "dialog", "data-i18n": "lib.toDataset", on: {click: openDatasetDialog}}),
     h("button.b", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "lib.rate",
                    on: {click: e => openPop("popRate", e.currentTarget, ratePop)}}),
+    // NSFW 分級：開了模糊才有（nsfw.js）
+    nsfwMode() !== "off" ? h("button.b", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "lib.nsfw",
+                                          on: {click: e => openPop("popNsfw", e.currentTarget, nsfwPop)}}) : null,
     h("button.b", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "lib.move",
-                   on: {click: e => openPop("popMove", e.currentTarget, () => movePop(L.tw.sel.slice(), L.ui, moved))}}),
+                   on: {click: e => openPop("popMove", e.currentTarget, () => movePop(L.tw.sel.slice(), L.ui, moved, {copyOnly: eagleOnly}))}}),
     sel.length === 1 ? h("button.b", {type: "button", "data-i18n": "lib.reveal",
                                        on: {click: () => post("/api/reveal", {id: sel[0].id})}}) : null,
     trashBtn,
@@ -206,6 +215,22 @@ function ratePop() {
       }}}, r ? "★".repeat(r) : "☆")))];
 }
 
+// NSFW 分級（使用者要求 2026-11-25）：選的圖一起設成一般／輕度／限制，或改回自動判斷（server/nsfw.py）
+function nsfwPop() {
+  const ids = L.tw.sel.slice();
+  const pick = async lv => {
+    closePop();
+    const d = await setLevel(ids, lv);
+    if (d.error) { say(t("lib.err", {msg: d.error}), "err"); return; }
+    say(lv == null ? t("lib.nsfwAuto", {n: ids.length}) : t("lib.nsfwSet", {n: ids.length, lv: t(`nsfw.lv.${lv}`)}), "ok");
+  };
+  return [
+    h("div.hd", {}, h("h3.title", {text: t("lib.nsfwTitle", {n: ids.length})})),
+    h("div.seg", {role: "group"}, [0, 1, 2].map(lv => h("button", {type: "button", "data-i18n": `nsfw.lv.${lv}`, on: {click: () => pick(lv)}})),
+      h("button", {type: "button", "data-i18n": "nsfw.auto", on: {click: () => pick(null)}})),
+    h("p.hint", {"data-i18n": "lib.nsfwHint"})];
+}
+
 // 搬移／複製之後：結果寫在牆的標題旁——動作列在選取清掉後會收起來，寫在裡面會看不到
 // （使用者回報 2026-10-10：生成頁搬移看起來沒反應；搬到圖庫裡的資料夾時圖照樣在牆上，更看不出搬了沒）
 function moved(d, mode) {
@@ -224,68 +249,17 @@ function note(text, kind = "") {
   L.noteTimer = setTimeout(() => { c.textContent = ""; }, kind === "err" ? 12000 : 6000);
 }
 
-// 加進資料集：蓋在畫面中間（使用者回饋：從動作列往上長的小視窗，資料集一多就超出畫面）。
-// 上面是資料集清單（01 資料集的那些，有封面，多了在框裡捲），下面可以直接打路徑或瀏覽（不存在會建）；圖複製過去、原圖不動
+// 加進資料集：挑資料集的視窗（dspick.js，02 打標的搬移／複製也用它）；圖複製過去、原圖不動
 function openDatasetDialog() {
   const ids = L.tw.sel.slice();
-  const back = document.activeElement;
-  const el = h("div.assets.confirm", {role: "dialog", "aria-modal": "true", "aria-labelledby": "tdsTitle"});
-  const close = () => {
-    removeEventListener("keydown", onKey, true);
-    el.remove();
-    document.body.classList.remove("viewing");
-    back?.focus?.();
-  };
-  // 「瀏覽…」開的資料夾視窗蓋在上面時，Esc 是關它的
-  const onKey = e => {
-    if (e.key === "Escape" && document.body.lastElementChild === el) { e.preventDefault(); e.stopPropagation(); close(); }
-  };
-  const input = h("input.find", {type: "text", "data-i18n-placeholder": "lib.dest", "data-i18n-aria": "lib.dest", spellcheck: "false",
-                                 on: {input: () => mark()}});
-  const list = h("div.tdslist", {role: "list"});
-  const mark = () => {
-    for (const b of list.children) b.setAttribute("aria-pressed", String(b.dataset.path === input.value.trim()));
-  };
-  get("/api/dataset/library").then(d => {
-    const items = (d.items || []).filter(it => !it.missing);
-    if (!items.length) { list.replaceChildren(h("p.dim.small", {text: t("lib.noDatasets")})); return; }
-    if (!input.value) input.value = items[0].path;
-    list.replaceChildren(...items.map(it => h("button.tdsitem", {type: "button", title: it.path, "data-path": it.path,
-      on: {click: () => { input.value = it.path; mark(); }, dblclick: () => run.click()}},
-      h("span.tdscover", {}, it.cover
-        ? h("img", {src: `/api/dataset/thumb?dir=${encodeURIComponent(it.path)}&path=${encodeURIComponent(it.cover)}&v=${it.cover_v}`,
-                    alt: "", loading: "lazy"}) : null),
-      h("span.tdsname", {}, h("b", {text: it.name}), h("span.small.dim", {text: t("dsl.count", {n: it.n, tagged: it.tagged})})),
-      h("span.c.small.dim", {text: it.path}))));
-    mark();
-  }).catch(() => list.replaceChildren());
-  const run = h("button.pill.primary", {type: "button", text: t("lib.doDataset", {n: ids.length}), on: {click: async () => {
-    const dir = input.value.trim();
-    if (!dir) { input.focus(); return; }
-    close();
-    const d = await post("/api/dataset/from_gallery", {ids, dir}).catch(e => ({error: e.message}));
-    if (d.error) { say(t("lib.err", {msg: d.error}), "err"); return; }
-    say(h("span", {}, t("lib.toDatasetDone", {n: d.copied, dest: lastPart(d.dir)}), " ",
-      h("a", {href: "#dataset", on: {click: e2 => { e2.preventDefault(); openDataset(d.dir); }}}, t("lib.openDataset"))), "ok");
-  }}});
-  const [hintBtn, hint] = info("lib.toDatasetHint");
-  el.addEventListener("click", e => { if (e.target === el) close(); });
-  el.append(h("div.apanel.cfpanel.tdspanel", {},
-    h("div.rhd", {}, h("h2.title", {id: "tdsTitle", text: t("lib.toDatasetN", {n: ids.length})}), hintBtn),
-    hint,
-    list,
-    h("div.newset", {}, input, h("button.pill", {type: "button", "data-i18n": "set.browse", on: {click: async () => {
-      const got = await pickFolder(input.value.trim());
-      if (got) { input.value = got; mark(); input.focus(); }
-    }}})),
-    h("div.sfoot", {}, h("span.sp"),
-      h("button.pill", {type: "button", "data-i18n": "cf.cancel", on: {click: close}}), run)));
-  translate(el);
-  addEventListener("keydown", onKey, true);
-  closePop();
-  document.body.append(el);
-  document.body.classList.add("viewing");
-  run.focus();
+  datasetDialog({
+    title: t("lib.toDatasetN", {n: ids.length}), hint: "lib.toDatasetHint", runText: () => t("lib.doDataset", {n: ids.length}),
+    onRun: async dir => {
+      const d = await post("/api/dataset/from_gallery", {ids, dir}).catch(e => ({error: e.message}));
+      if (d.error) { say(t("lib.err", {msg: d.error}), "err"); return; }
+      say(h("span", {}, t("lib.toDatasetDone", {n: d.copied, dest: lastPart(d.dir)}), " ",
+        h("a", {href: "#dataset", on: {click: e2 => { e2.preventDefault(); openDataset(d.dir); }}}, t("lib.openDataset"))), "ok");
+    }});
 }
 
 // 設定改了：動作列開著的話重畫（按鈕在「丟進回收桶」與「刪除」之間換）
@@ -299,7 +273,8 @@ async function runTrash(ids, mode) {
   const d = await removeFiles(ids, mode);
   note(trashText(d, mode), d.error || d.failed ? "err" : "ok");
   if (d.error) return;
-  L.tw.remove(ids);
+  // 只拿掉真的丟掉的（gone）：Eagle 沒開、開的不是那個檔案庫時那幾張還在圖庫裡
+  L.tw.remove(d.gone || ids);
   filesChanged(L.tw);
 }
 
@@ -325,6 +300,17 @@ function filesChanged(wall) {
   else L.stale = true;
 }
 addEventListener("coco:files", e => filesChanged(e.detail?.wall));
+
+// 立刻分級（使用者要求 2026-11-25）：分級平常在開 CoCo 時與之後每小時做一次（server/nsfw.py），這裡不等、馬上在背景判斷
+async function runNsfw() {
+  const d = await post("/api/nsfw/run", {}).catch(err => ({error: err.message}));
+  const c = $("libNote");
+  if (!c) return;
+  const n = (d.left || 0).toLocaleString(lang());
+  c.textContent = d.error ? t("lib.err", {msg: d.error})
+    : d.why === "lite" ? t("lib.nsfwRunLite") : d.why === "model" ? t("lib.nsfwRunModel")
+    : !d.left ? t("lib.nsfwRunNone") : t(d.busy ? "lib.nsfwRunAfter" : "lib.nsfwRunStart", {n});
+}
 
 async function rescan(e) {
   const btn = e.currentTarget;
@@ -365,8 +351,10 @@ function morePop() {
     h("div.row", {}, h("span.lbl", {"data-i18n": "lib.manage"}),
       h("div.rowbtns", {},
         h("button.pill", {type: "button", "data-i18n": "lib.rescan", on: {click: rescan}}),
+        nsfwMode() !== "off" ? h("button.pill", {type: "button", "data-i18n": "lib.nsfwRun", on: {click: runNsfw}}) : null,
         h("button.pill", {type: "button", "aria-haspopup": "dialog", "data-i18n": "trash.title", "data-i18n-title": "trash.open",
-                          on: {click: () => { closePop(); openTrash(trashRestored); }}})))];
+                          on: {click: () => { closePop(); openTrash(trashRestored); }}}),
+        ailogButton(trashRestored)))];
 }
 
 // 畫面組好之後呼叫：篩選列與動作列要依目前狀態填內容
@@ -378,6 +366,14 @@ export function afterRender() {
 document.addEventListener("keydown", e => {
   // Esc：沒有開著的小視窗時，取消選取
   if (e.key === "Escape" && !e.defaultPrevented && L.tw?.sel.length && $("tray")) L.tw.clearSelection();
+  // Delete：等於按動作列的「丟進回收桶」（設定開了直接刪除就是「刪除」），一樣要按兩次、被用到的先問（使用者要求 2026-11-24）。
+  // 圖庫空間與工作室的牆共用這個動作列；看大圖、確認視窗之類的疊層開著時不管（看大圖的在 viewer.js，刪的是那張）
+  if (e.key === "Delete" && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && L.tw?.sel.length
+      && !document.body.classList.contains("viewing") && !e.target.closest?.("input, textarea, select, [contenteditable]")) {
+    const tray = $("tray"), btn = $("btnTrash");
+    if (tray && !tray.hidden && btn && btn.getAttribute("aria-disabled") !== "true") { e.preventDefault(); btn.click(); }
+    return;
+  }
   // 以下只在圖庫空間、沒有在打字、沒有開著看大圖之類的疊層時
   if (e.defaultPrevented || location.hash !== "#library" || !L.wall) return;
   if (e.target.closest?.("input, textarea, select, [contenteditable]") || document.body.classList.contains("viewing")) return;

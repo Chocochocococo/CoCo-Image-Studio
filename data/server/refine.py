@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from .library import thumb_ver
+from .prompts import strip_comments
 from .state import C
 
 from i18n import tr
@@ -23,8 +24,8 @@ _COLS = ("id, filename, path, mtime, width, height, rating, model, seed, prompt,
 
 # 用指示修圖的其他參考圖（圖2、圖3）最多幾張：每多一張，主模型要看的圖片 token 多約 4096 個（Qwen 的文字編碼器另外多約 1000 個）
 EDIT_REFS_MAX = 2
-# 能用指示修圖的架構：Qwen Image 2.1、FLUX.2 klein（4B、9B）、FLUX.1 Kontext
-EDIT_ARCHS = ("qwen21", "klein4", "klein9", "kontext")
+# 能用指示修圖的架構：Qwen Image 2.1、FLUX.2 klein（4B、9B）、FLUX.1 Kontext、MOSS-Image（要另外有修圖 LoRA，見 core/moss.py）
+EDIT_ARCHS = ("qwen21", "klein4", "klein9", "kontext", "moss")
 
 
 def snap(v, step=SIZE_STEP):
@@ -46,6 +47,7 @@ def _item(r):
     d["upscale"] = ex.get("upscale") or None          # 高清化出來的：{scale, detail}
     d["outpaint"] = ex.get("outpaint") or 0           # 擴圖出來的（版本列標「擴圖」）
     d["edit"] = ex.get("edit") or 0                   # 用 Qwen 修圖出來的（版本列標「修圖」）
+    d["sketch"] = ex.get("sketch") or 0               # 精修的「手稿」存下來的那張（版本列標「手稿」，server/sketch.py）
     d["user_prompt"] = ex.get("user_prompt")
     d["user_negative"] = ex.get("user_negative")
     # 精修照原圖的模型與參數時要用（Anima 的 shift 記在 extra）
@@ -122,7 +124,7 @@ def clean_faces(faces, size, limit=12):
         if x1 - x0 < 8 or y1 - y0 < 8:
             return {"error": tr("srv.rf.badFace")}
         item = {"box": [x0, y0, x1, y1]}
-        p = str(f.get("prompt") or "").strip()[:500]
+        p = strip_comments(str(f.get("prompt") or "")).strip()[:500]        # 每張臉的提示詞也一樣拿掉 # 註解
         if p:
             item["prompt"] = p
         out.append(item)
@@ -198,13 +200,21 @@ def save_mask(data_url, size):
     return {"path": str(path)}
 
 
-def save_sketch(data_url, size):
-    """精修頁塗的顏色（canvas 匯出、透明底的 PNG data URL）→ 存成 RGBA PNG，回傳 {path}、{path: None}（沒塗）或 {error}
+def mask_opts(data, size):
+    """請求裡的遮罩與邊緣柔化 → 生成用的 {mask_image, mask_blur} 或 {error}（局部重繪與只改塗到的地方的修圖共用）"""
+    m = save_mask(data.get("mask"), size)
+    if "error" in m:
+        return m
+    try:
+        blur = max(0, min(64, int(data.get("mask_blur", 8))))
+    except (TypeError, ValueError):
+        blur = 8
+    return {"mask_image": m["path"], "mask_blur": blur}
 
-    跟遮罩一樣存在 masks/、檔名是內容的雜湊（前面加 sk-）。重畫時先把顏色蓋在底圖上當起點
-    """
+
+def read_sketch(data_url, size):
+    """精修頁塗的顏色（canvas 匯出、透明底的 PNG data URL）→ RGBA 圖，大小照 size；不對回 {error}"""
     import base64
-    import hashlib
     import io
     from PIL import Image
 
@@ -223,6 +233,20 @@ def save_sketch(data_url, size):
         return {"error": tr("srv.rf.sketchBad")}
     if im.size != tuple(size):
         im = im.resize(tuple(size), Image.NEAREST)
+    return im
+
+
+def save_sketch(data_url, size):
+    """局部重繪塗的顏色 → 存成 RGBA PNG，回傳 {path}、{path: None}（沒塗）或 {error}
+
+    跟遮罩一樣存在 masks/、檔名是內容的雜湊（前面加 sk-）。重畫時先把顏色蓋在底圖上當起點
+    """
+    import hashlib
+    import io
+
+    im = read_sketch(data_url, size)
+    if isinstance(im, dict):
+        return im
     if not im.getchannel("A").getbbox():
         return {"path": None}
     buf = io.BytesIO()

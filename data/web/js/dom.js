@@ -48,6 +48,27 @@ export const REUSE = [
   ["path", {d: "M12.3 1.4v3.2H9.1", fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round"}],
 ];
 
+// 打開的書：提示詞的「開啟標籤庫」
+export const BOOK = [
+  ["path", {d: "M8 4.3C6.6 3.3 4.6 2.9 1.8 3.1v9.2c2.8-.2 4.8.2 6.2 1.2 1.4-1 3.4-1.4 6.2-1.2V3.1c-2.8-.2-4.8.2-6.2 1.2z",
+            fill: "none", stroke: "currentColor", "stroke-width": 1.4, "stroke-linejoin": "round"}],
+  ["path", {d: "M8 4.3v9.2", fill: "none", stroke: "currentColor", "stroke-width": 1.4}],
+];
+
+// 畫面裡兩個方框：提示詞的「分區」
+export const REGIONS = [
+  ["rect", {x: 1.5, y: 2.5, width: 13, height: 11, rx: 2, fill: "none", stroke: "currentColor", "stroke-width": 1.4}],
+  ["rect", {x: 3.6, y: 4.6, width: 3.9, height: 6.8, rx: 1, fill: "currentColor", opacity: 0.5}],
+  ["rect", {x: 8.5, y: 4.6, width: 3.9, height: 6.8, rx: 1, fill: "currentColor"}],
+];
+
+// 眼睛：頂端列的「暫時不模糊」（NSFW 圖片）
+export const EYE = [
+  ["path", {d: "M1.3 8C2.8 5 5.2 3.4 8 3.4S13.2 5 14.7 8c-1.5 3-3.9 4.6-6.7 4.6S2.8 11 1.3 8z",
+            fill: "none", stroke: "currentColor", "stroke-width": 1.4, "stroke-linejoin": "round"}],
+  ["circle", {cx: 8, cy: 8, r: 2.2, fill: "none", stroke: "currentColor", "stroke-width": 1.4}],
+];
+
 export const DIE = [
   ["rect", {x: 1.5, y: 1.5, width: 13, height: 13, rx: 3.5, fill: "none", stroke: "currentColor", "stroke-width": 1.5}],
   ["circle", {cx: 5, cy: 5, r: 1.3, fill: "currentColor"}],

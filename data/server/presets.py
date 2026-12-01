@@ -16,6 +16,7 @@ import re
 import threading
 from pathlib import Path
 
+from .prompts import strip_comments
 from .state import C, res_stem
 
 from i18n import tr
@@ -161,9 +162,10 @@ def _join(base, tags, position):
 
 
 def apply(prompt, negative, preset):
-    """回傳 (完整提示詞, 完整負面, 實際加上的 {quality, negative})"""
-    q = missing(prompt, preset.get("quality", ""))
-    n = missing(negative, preset.get("negative", ""))
+    """回傳 (完整提示詞, 完整負面, 實際加上的 {quality, negative})。
+    品質標籤與預設負面裡的 # 註解先拿掉（生成前一律拿掉，prompts.strip_comments；提示詞與負面由呼叫端先拿掉）"""
+    q = missing(prompt, strip_comments(preset.get("quality", "")))
+    n = missing(negative, strip_comments(preset.get("negative", "")))
     full_p = _join(prompt, q, preset.get("position", "before"))
     full_n = _join(negative, n, "after")
     return full_p, full_n, {"quality": ", ".join(q), "negative": ", ".join(n)}

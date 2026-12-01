@@ -49,6 +49,12 @@ datasets.json
 masks/
 covers/
 edits/
+# AI 助理連線（MCP）的通行碼：每次開 CoCo 換一組，開關打開時才寫（server/mcp.py）
+mcp_token.json
+mcp_token.json.tmp
+# AI 整理紀錄（server/mcporg.py）：AI 搬了哪些、改之前的評分與分級，復原要用
+mcp_log.json
+mcp_log.json.tmp
 
 # 使用者的變數與萬用字元：範例在 data/assets/examples，第一次啟動時複製過去（server/userdata.py 的 ensure_examples）。
 # 不進 git、不在公開版的 zip 裡，覆蓋更新才不會把使用者改過的蓋回範例
@@ -96,3 +102,9 @@ install_mode.txt
 /data/python/
 /data/python.nupkg
 /data/python.tmp/
+
+# 到 Civitai 查詢（server/civitai.py）：使用者自己的 API 金鑰與查到的資料
+civitai_key.json
+civitai_key.json.tmp
+civitai_info.json
+civitai_info.json.tmp

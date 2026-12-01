@@ -87,14 +87,19 @@ def sidecar(path):
         return ""
 
 
-def known(path):
-    """不用讀整個檔就知道的整檔 SHA256（說明檔或之前算過的）；不知道回 ''"""
+def table():
+    """算過的整檔雜湊（路徑 → {sig, sha256}）：要查很多個檔時讀一次傳給 known"""
+    return _load()
+
+
+def known(path, table=None):
+    """不用讀整個檔就知道的整檔 SHA256（說明檔或之前算過的）；不知道回 ''。table：先讀好的 table()（不用每次讀檔）"""
     p = Path(path)
     h = sidecar(p)
     if h:
         return h
     try:
-        e = _load().get(str(p))
+        e = (table if table is not None else _load()).get(str(p))
         if e and e.get("sig") == _sig(p):
             return e["sha256"]
     except OSError:

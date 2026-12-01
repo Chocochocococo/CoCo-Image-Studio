@@ -42,7 +42,7 @@ _TIMER = [None]
 on_release = None
 ERRORS = []
 
-# selected_tags.csv 的分類：0 一般、4 角色、9 分級（general／sensitive／…，打標不用）
+# selected_tags.csv 的分類：0 一般、4 角色、9 分級（general／sensitive／…，打標不用；圖庫的 NSFW 分級用，見 ratings）
 GENERAL, CHARACTER, RATING = 0, 4, 9
 
 
@@ -398,6 +398,18 @@ def predict(model_dir, paths, floor=FLOOR):
         idx = np.nonzero((row >= floor) & keep)[0]
         idx = idx[np.argsort(-row[idx], kind="stable")]
         res[i] = [[tags[j][0], tags[j][1], round(float(row[j]), 4)] for j in idx]
+    return res
+
+
+def ratings(model_dir, paths):
+    """圖庫的 NSFW 分級（server/nsfw.py）：圖的路徑 → 每張 {分級名稱: 機率}，分級是 selected_tags.csv 分類 9 的那幾個
+    （general／sensitive／questionable／explicit）；讀不了的是 None。怎麼分成三級在伺服器那端決定"""
+    pr, ok = probs(model_dir, paths)
+    _, tags, _, _ = _M[str(model_dir)]
+    idx = [j for j, (_, c) in enumerate(tags) if c == RATING]
+    res = [None] * len(paths)
+    for row, i in zip(pr, ok):
+        res[i] = {tags[j][0]: round(float(row[j]), 4) for j in idx}
     return res
 
 

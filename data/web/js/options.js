@@ -6,15 +6,19 @@
 // core/pipeline.py detect_arch() 的回傳值 → 顯示名稱
 export const ARCH_LABEL = {sdxl: "SDXL", anima: "Anima", zimage: "Z-Image", krea2: "Krea 2", qwen21: "Qwen Image 2.1",
                            klein4: "FLUX.2 klein 4B", klein9: "FLUX.2 klein 9B", flux1: "FLUX.1 dev", flux1s: "FLUX.1 schnell",
-                           kontext: "FLUX.1 Kontext",
+                           kontext: "FLUX.1 Kontext", moss: "MOSS-Image",
                            sd15: "SD 1.5"};
 
 // flow matching 的架構：「只支援 Anima」那兩組取樣器也能用、有 shift、沒有 CLIP skip
-export const FLOW_ARCHS = ["anima", "zimage", "krea2", "qwen21", "klein4", "klein9", "flux1", "flux1s", "kontext"];
+export const FLOW_ARCHS = ["anima", "zimage", "krea2", "qwen21", "klein4", "klein9", "flux1", "flux1s", "kontext", "moss"];
+// Hires fix 能用的架構（server/upscalers.HIRES_ARCHS、core/pipeline.hires_ok）：SD 1.5 沒有 img2img 的路
+export const HIRES_ARCHS = ["sdxl", ...FLOW_ARCHS];
+// Hires fix 放大後的寬高對齊多少（core/pipeline.hires_align）：SDXL 照 Forge 對齊 8，其他對齊 16（跟生成台的寬高一樣）
+export const hiresAlign = arch => (arch === "sdxl" ? 8 : 16);
 // shift 一個架構記一格（Anima 3.0、Z-Image 6.0、Krea 2 3.16、Qwen Image 2.1 2.0、FLUX.2 klein 9.89（4B、9B 共用）、
-// FLUX.1 dev 3.16、schnell 1，伺服器 handler.SHIFT_FIELDS 同一張表）
+// FLUX.1 dev 3.16、schnell 1、MOSS-Image 5，伺服器 handler.SHIFT_FIELDS 同一張表）
 const SHIFT_KEYS = {zimage: "ZIMAGE_SHIFT", krea2: "KREA2_SHIFT", qwen21: "QWEN21_SHIFT", klein4: "FLUX2_SHIFT", klein9: "FLUX2_SHIFT",
-                    flux1: "FLUX1_SHIFT", flux1s: "FLUX1S_SHIFT", kontext: "FLUX1_SHIFT"};
+                    flux1: "FLUX1_SHIFT", flux1s: "FLUX1S_SHIFT", kontext: "FLUX1_SHIFT", moss: "MOSS_SHIFT"};
 export const shiftKey = arch => SHIFT_KEYS[arch] || "ANIMA_SHIFT";
 
 // 分組只是為了好找：舊介面一整排二十幾個，常用的被埋在中間。
@@ -88,14 +92,15 @@ export function mapSampler(sampler, schedule) {
 
 // ── 精修照原圖的模型與參數（使用者筆記：修臉要用原圖的模型，不然畫風對不上）──
 // src：精修頁的底圖（server/refine._item）；models：資源清單（/api/res?kind=model 的 items）。
-// ── 精修的「用指示修圖」：Qwen Image 2.1、FLUX.2 klein 或 FLUX.1 Kontext（server/refine.EDIT_ARCHS 同一張表）──
-export const EDIT_ARCHS = ["qwen21", "klein4", "klein9", "kontext"];
+// ── 精修的「用指示修圖」：Qwen Image 2.1、FLUX.2 klein、FLUX.1 Kontext 或 MOSS-Image（server/refine.EDIT_ARCHS 同一張表）──
+export const EDIT_ARCHS = ["qwen21", "klein4", "klein9", "kontext", "moss"];
 // 參數照模型家族各記各的（官方建議差很多）：klein 4B、9B 一組。沒改過用官方建議
-// （Qwen Image 2.1 40 步；klein 蒸餾版 4 步，Base 版官方 50 步、CFG 4，改了會記住；Kontext 28 步、guidance 2.5）
+// （Qwen Image 2.1 40 步；klein 蒸餾版 4 步，Base 版官方 50 步、CFG 4，改了會記住；Kontext 28 步、guidance 2.5；
+// MOSS-Image 照 ComfyUI 官方修圖範本 30 步、CFG 4）
 const EDIT_DEFAULTS = {qwen21: {steps: 40, cfg: 1, sampler: "Euler"}, klein: {steps: 4, cfg: 1, sampler: "Euler"},
-                       kontext: {steps: 28, cfg: 2.5, sampler: "Euler"}};
+                       kontext: {steps: 28, cfg: 2.5, sampler: "Euler"}, moss: {steps: 30, cfg: 4, sampler: "Euler"}};
 const EDIT_PARAMS = ["steps", "cfg", "sampler"];
-export const editFamily = arch => arch === "qwen21" || arch === "kontext" ? arch : "klein";
+export const editFamily = arch => ["qwen21", "kontext", "moss"].includes(arch) ? arch : "klein";
 
 // 修圖面板目前的設定。redit：介面偏好（{model, size, by: {qwen21: {...}, klein: {...}}}）；以前只有 Qwen 時
 // 參數直接放在 redit 底下，照舊算 Qwen 的。shift 用生成台那個架構的（gen：生成台的設定）
@@ -140,7 +145,7 @@ export function editSize(w, h, size) {
 
 // 找得到原圖的模型：模型與參數都照原圖，原圖沒記的單一欄位才留給生成台（不蓋掉）。
 // 原圖沒記模型、或模型檔已經找不到：整組用生成台的——不混用，Anima 的 CFG、取樣器拿去給 SDXL 反而壞。
-// 回傳 {ok, over: 要蓋掉的參數, name: 模型名稱, why: 用不了的原因（"noMeta" / "noModel"）}
+// 回傳 {ok, over: 要蓋掉的參數, name: 模型名稱, arch: 架構（清單有帶才有）, why: 用不了的原因（"noMeta" / "noModel"）}
 export function sourceParams(src, models) {
   const key = s => String(s || "").replace(/\\/g, "/").split("/").pop().replace(/\.(safetensors|ckpt|pt|sft)$/i, "").toLowerCase();
   if (!src?.model) return {ok: false, over: {}, why: "noMeta"};
@@ -155,7 +160,8 @@ export function sourceParams(src, models) {
   if (num(src.cfg) != null) over.cfg = num(src.cfg);
   if (num(src.clip_skip) > 0) over.clip_skip = num(src.clip_skip);
   if (num(src.shift) > 0) over.shift = num(src.shift);
-  return {ok: true, over, name: hit.name};
+  // 清單有架構（/api/assets）就一起帶：精修頁照這次實際用的架構換手稿的三段（refine.js 的 runArch）
+  return {ok: true, over, name: hit.name, ...(hit.arch ? {arch: hit.arch} : {})};
 }
 
 // 跟 server/prompts.py 的 _LORA_TAG、_DYN_SYNTAX 同一條規則
@@ -227,7 +233,7 @@ export function setLoraWeight(prompt, name, weight) {
   return String(prompt || "").replace(tagRe(name), `<lora:${name}:${fmtWeight(weight)}>`);
 }
 
-// ── Embeddings：提示詞裡寫檔名就套用（跟 core/embeddings.py 的 used() 同一條規則：
+// ── Embeddings：提示詞裡寫檔名（或資源庫的觸發詞）就套用（跟 core/embeddings.py 的 used() 同一條規則：
 // 不分大小寫、可以寫成 embedding:名字、前後不能接著字母數字底線連字號） ──
 const embRe = (name, flags = "i") =>
   new RegExp(`(?<![\\w\\-.:])(?:embedding:)?${escRe(name)}(?:\\.(?:safetensors|pt|bin))?(?![\\w\\-])`, flags);

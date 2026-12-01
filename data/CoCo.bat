@@ -55,7 +55,8 @@ rem   7  truststore: downloads use the Windows certificate store (antivirus HTTP
 rem   8  Pillow 13 (security fixes, incl. the JPEG decoder) with certifi, urllib3, fsspec
 rem   9  every download is checked against the SHA256 in the lock files (--require-hashes);
 rem      Light and torch get their own lock files
-set "DEPS_REV=9"
+rem  10  setuptools 84.2.1 and filelock 4.2.4 (security fixes)
+set "DEPS_REV=10"
 set "READY_TAG=%TORCH_VER%+%CU_TAG% deps%DEPS_REV%"
 set "LITE_TAG=%TORCH_VER%+cpu deps%DEPS_REV% lite"
 

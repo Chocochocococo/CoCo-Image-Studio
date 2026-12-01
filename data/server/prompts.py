@@ -182,6 +182,219 @@ def tag_key(text):
     return re.sub(r"\\([()])", r"\1", (text or "").strip()).replace(" ", "_").lower()
 
 
+# ---------------------------------------------------------------- 照分類瀏覽內建庫（資源庫 → 標籤 →「內建標籤庫」，2026-11-13）
+# 左邊清單的順序：描述性的照標籤模式的顏色組排，角色、作品、畫師這幾個很大的放最後
+BROWSE_CATS = ("subject", "age", "species", "profession", "hair", "eyes", "appearance", "clothing", "accessory", "expression",
+               "mood", "pose", "action", "composition", "scene", "lighting", "weather_time", "effect", "object", "quality",
+               "meta", "negative", "uncategorized", "character", "copyright", "artist", "lore", "contributor")
+HAS_ZH, IS_NSFW = 1, 2
+_BROWSE = {"key": None}
+# 提示詞的「隨機」能抽的內建分類（品質、負面常用、未分類、設定、貢獻者拿來抽沒有意義）
+RANDOM_CATS = tuple(c for c in BROWSE_CATS if c not in ("quality", "negative", "uncategorized", "lore", "contributor"))
+
+# 內建庫的 NSFW 標記只有泳裝、胸部這一級（10902 個），e621 來的露骨詞幾乎都標成 0：2026-11-13 查各分類常用的前 300 個，
+# 姿勢有 cowgirl_position、doggystyle，外觀有 balls、genital_fluids，主體有 male/female、anthro_on_feral…（加「只要有中文的」
+# 也擋不掉，都翻譯了）。所以「排除 NSFW」另外照名字擋（概念同使用者 WAI 靈感生成器的黑名單）：名稱照 _ / - 空白 括號拆成字，
+# 整個字相同才算——glass、grass、buttons、butterfly、spread_arms 不會被誤擋。寧可多擋：隨機抽少一個正常詞沒差，抽到露骨的就糟了
+NSFW_WORDS = frozenset((
+    # 身體
+    "nude", "naked", "nudity", "nipple", "nipples", "areola", "areolae", "pussy", "vagina", "vaginal", "vulva", "penis", "penises",
+    "penile", "cock", "dick", "glans", "foreskin", "circumcised", "uncircumcised", "testicles", "testicle", "scrotum", "balls",
+    "backsack", "knotted", "knotting", "sheath", "sheathed", "teats", "clitoris", "clitoral", "labia", "urethral", "anus", "anal",
+    "genital", "genitals", "genitalia", "privates", "pubic", "pubes", "crotch", "groin", "cameltoe", "bulge", "erection",
+    "breast", "breasts", "boob", "boobs", "moobs", "oppai", "ass", "butt", "hyper", "intersex", "futanari", "futa", "gynomorph",
+    "andromorph", "herm", "maleherm", "lactation", "lactating", "pregnant", "pregnancy", "impregnation", "breeding",
+    # 體液
+    "cum", "cumshot", "cumming", "creampie", "bukkake", "semen", "precum", "ejaculation", "pee", "peeing", "urine", "wetting",
+    "watersports", "scat", "scatplay", "pooping", "soiling",
+    # 行為
+    "sex", "sexes", "sexual", "sexually", "sexy", "hetero", "orgasm", "orgasms", "fellatio", "blowjob", "deepthroat", "cunnilingus",
+    "paizuri", "titfuck", "titjob", "handjob", "footjob", "fingering", "rimming", "fondling", "groping", "grope", "sucking",
+    "masturbation", "thrusting", "humping", "tribadism", "facesitting", "oral", "penetration", "penetrating", "penetrated",
+    "insertion", "threesome", "foursome", "ffm", "mmf", "orgy", "gangbang", "rape", "raped", "consent", "consentacles",
+    "fuck", "fucked", "fucking", "oviposition", "voyeur", "voyeurism", "exhibitionism", "stripping",
+    "undressing", "topless", "bottomless", "spanking", "petplay", "ageplay", "femdom", "maledom",
+    # 體位
+    "position", "missionary", "doggystyle", "congress", "straddle", "presenting", "hindquarters",
+    # 表情、氣氛
+    "ahegao", "pleasure", "pleasured", "moan", "moans", "moaning", "aroused", "arousal", "lust", "lustful", "overstimulation",
+    "lewd", "hentai", "nsfw", "pervert", "fetish", "kink", "cuckold", "cuckolding", "netorare", "ntr", "infidelity", "incest",
+    "incestuous", "twincest", "snuff", "endosoma", "xenophilia", "infantilism", "olfactophilia", "humiliation", "degradation",
+    "submission", "unchastity", "prostitution", "prostitute", "hooker", "escort", "porn", "pornstar", "stripper", "yuujo",
+    # 關係（e621、BDSM）
+    "dominant", "submissive", "dominatrix", "dom", "doms", "sub", "subs", "slave", "barazoku", "mesugaki",
+    "loli", "lolicon", "lolidom", "shota", "shotacon", "shotadom", "toddlercon", "cub", "pred", "prey", "vore",
+    # 衣著、道具
+    "pantyshot", "upskirt", "upshorts", "downblouse", "panties", "panty", "underwear", "lingerie", "thong", "bra", "skimpy",
+    "pasties", "maebari", "buttplug", "dildo", "vibrator", "condom", "condoms", "chastity", "bondage", "bdsm", "shibari",
+    "hogtie", "frogtie", "bound", "gag", "gagged", "restrained", "restrainted", "restraint", "restraints",
+    "tentacle", "tentacles", "gore", "guro", "censored", "censor", "censorship", "censoring", "uncensored", "mosaic",
+    "inflation", "expansion",
+    # 第二輪（看過第一輪擋完、新擠進前 300 的）
+    "dominating", "cuck", "cuckquean", "futasub", "nudist", "cheating", "pantsless", "virgin", "cunt", "cuntboy", "eunuch",
+    "fivesome", "versatile", "seme", "uke", "leashed", "leashing", "hung", "hemipenes", "hemipenis", "sucked", "suspension",
+    "frogtied", "stuck", "toying", "irrumatio", "defloration", "spitroast", "pokephilia", "zoophilia", "bestiality", "fondle",
+    "erect", "spanked", "cervical", "smothering", "backboob", "indecency", "digestion", "musk", "cumdrip", "throbbing",
+    "fluids", "fart", "slosh", "sloshing", "strapon", "diaper", "diapers", "feces", "bara", "newhalf", "inbred", "tits", "titty",
+    "nudes"))
+# 字串裡出現就擋：黏在一起的寫法（pussyjob、micropenis、caught_masturbating、pornography 在前 1000 個裡）。
+# 只放不會出現在正常詞裡的字根——sex（sextuplets）、cum（cucumber、cumulonimbus）、cock（cockpit、peacock）不能放，寫完整的詞
+NSFW_PHRASES = ("fuck", "penis", "pussy", "masturbat", "fellat", "porn", "nipple", "ejaculat", "orgasm", "hentai", "vagin",
+                "breastfeed", "breastmilk", "breastless", "crotchless", "manboob", "bondage", "cumdump", "cumshot", "cumlube",
+                "cumsplosion", "cumflation", "titfuck", "teatfuck", "sexbot", "sexting", "sexsomnia", "sexercise", "sextoy",
+                "cockslap", "kinktober", "buttsex",
+                "see-through", "cross-section", "x-ray", "spread_legs", "no_panties", "no_bra", "no_pants", "pants_down",
+                "bottomwear_down", "partially_clothed", "revealing_clothes", "micro_bikini", "slingshot_swimsuit",
+                "reverse_bunnysuit", "wardrobe_malfunction", "clothes_lift", "clothing_lift", "shirt_lift", "skirt_lift",
+                "dress_lift", "sweater_lift", "lifting_own_clothes", "raised_shirt", "raised_topwear", "raised_clothing",
+                "clothing_aside", "clothes_pull", "clothing_pull", "shirt_pull", "shorts_pull", "dress_pull", "pants_pull",
+                "pulling_own_clothes", "strap_pull", "bodily_fluids", "camel_toe", "cleft_of_venus", "ball_tuft", "ball_lick",
+                "ball_slap", "ball_fondling", "ball_suck", "ball_grab", "deep_throat", "mating_press", "prone_bone",
+                "top-down_bottom-up", "sitting_on_face", "hot_dogging", "hands-free", "fully_inside", "partially_inside",
+                "reach_around", "caught_in_the_act", "sheet_grab", "grabbing_sheets", "foot_play", "foot_lick", "food_play",
+                "size_play", "in_heat", "pent_up", "begging_for_more", "secretly_loves_it", "naughty_face", "post_nut",
+                "free_use", "bad_end", "child_grooming", "child_bride", "blowing_adult", "blowing_young", "porn_star",
+                "av_idol", "exotic_dancer", "prince_albert", "legs_tied", "hands_tied", "arms_tied", "leather_daddy",
+                "ugly_bastard", "multiple_partners", "ball_size", "throat_swabbing", "lifting_another's_clothes", "male_pov",
+                "servicing_from_below", "taker_pov", "receiving_pov", "clothes_on_and_off", "through_clothing",
+                "inside_clothing", "view_between_legs", "inside_stomach", "stomach_acid", "morning_after", "steaming_body",
+                "slap_mark", "knot_train", "public_exposure", "casual_exposure", "assisted_exposure", "friends_with_benefits",
+                "master/pet", "human_pet", "larger_young", "overweight_top", "adult_baby")
+# e621 的配對寫法：male/female、gynomorph/herm（誰跟誰做）；anthro_on_feral、adult_on_young（誰在誰上面）；girl_on_top、male_on_bottom。
+# animal_on_head、sitting_on_chair 這種不算（前面的字不是人或性別）
+_PAIR = re.compile(r"(?:^|_)(?:anthro|human|feral|humanoid|male|female|young|younger|adult|older|child|toddler|ambiguous|gynomorph"
+                   r"|andromorph|herm|adolescent|teenager|loli|cub|monster|taur|muscular|macro|micro|femboy|larger|smaller|tentacle)_on_"
+                   r"|(?:^|_)on_(?:top|bottom)$"
+                   r"|^(?:male|female|gynomorph|andromorph|herm|maleherm|ambiguous|intersex|femboy|anthro|feral|human|humanoid)/")
+# 單獨一個字才算：facial（顏射）、internal（透視性交）、69、knot（犬科性器）、flashing（露出）、folded（壓腿的體位）；
+# facial_hair、top_knot、flower_knot、flashing_light、folded_ponytail 是正常的詞
+NSFW_EXACT = frozenset(("facial", "internal", "69", "knot", "flashing", "folded"))
+_NAME_WORDS = re.compile(r"[_/\-\s()]+")
+
+
+def _any_of(words):
+    """「字串裡有沒有其中一個」的正規表示式，照字首合併成樹（porn、porn_star → porn(?:_star)?）。
+    內建庫 22 萬個逐一 `p in n` 要 1.1 秒、直接用 | 串起來 0.43 秒、合併成樹 0.1 秒（2026-11-13，第一次瀏覽、第一次抽內建分類時等的就是這個）"""
+    tree = {}
+    for w in words:
+        d = tree
+        for ch in w:
+            d = d.setdefault(ch, {})
+        d[""] = {}
+
+    def build(d):
+        alts = [re.escape(ch) + build(sub) for ch, sub in sorted(d.items()) if ch]
+        if not alts:
+            return ""
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return f"(?:{body})?" if "" in d else body
+    return re.compile(build(tree))
+
+
+_PHRASES = _any_of(NSFW_PHRASES)
+
+
+def nsfw_name(name):
+    """名稱看起來是 NSFW 的（內建庫沒標到的那些）。你的標籤可能用空白、括號前帶反斜線，先統一成內建庫的寫法"""
+    n = str(name or "").lower().replace("\\", "").replace(" ", "_")
+    return (n in NSFW_EXACT or bool(_PHRASES.search(n)) or bool(_PAIR.search(n))
+            or not NSFW_WORDS.isdisjoint(_NAME_WORDS.split(n)))
+
+
+def _browse_index():
+    """{cats: {分類: array（標籤 id，使用次數多的在前）}, flags: bytearray（id → 有中文 1｜NSFW 2）, counts: {分類: [全部, 有中文, 非 NSFW, 兩者]}}。
+    分類與中文照疊加檔（標籤模式顯示的那個），base.db 沒有分類的索引、疊加檔又改了不少分類，所以先掃一遍建好（約半秒）；
+    只記 id 與旗標（約 2～3 MB，整份資料放記憶體要 50 MB），疊加檔改了才重建"""
+    over = zh_overlay()
+    key = (_ZH["key"], str(TAGS_DB))
+    if _BROWSE["key"] == key:
+        return _BROWSE
+    from array import array
+    cats, counts = {}, {}
+    con = sqlite3.connect(f"file:{TAGS_DB}?mode=ro", uri=True)
+    try:
+        top = con.execute("SELECT MAX(id) FROM tags").fetchone()[0] or 0
+        flags = bytearray(top + 1)
+        for rid, name, zh, cat, nsfw in con.execute("SELECT id, name, zh, cat, nsfw FROM tags ORDER BY posts DESC, id"):
+            o = over.get(name)
+            if o and o[0]:
+                zh = "" if o[0] == ZH_CLEAR else o[0]
+            cat = o[1] if o and o[1] else cat
+            f = (HAS_ZH if zh else 0) | (IS_NSFW if nsfw or nsfw_name(name) else 0)
+            flags[rid] = f
+            cats.setdefault(cat, array("i")).append(rid)
+            c = counts.setdefault(cat, [0, 0, 0, 0])
+            c[0] += 1
+            c[1] += bool(f & HAS_ZH)
+            c[2] += not f & IS_NSFW
+            c[3] += bool(f & HAS_ZH) and not f & IS_NSFW
+    finally:
+        con.close()
+    _BROWSE.update(key=key, cats=cats, flags=flags, counts=counts)
+    return _BROWSE
+
+
+def _rows(ids):
+    """id → 一筆（name、中文、分類照疊加檔、使用次數、NSFW），照 ids 的順序"""
+    if not ids:
+        return []
+    con = sqlite3.connect(f"file:{TAGS_DB}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        got = {}
+        for i in range(0, len(ids), 500):
+            part = list(ids[i:i + 500])
+            for r in con.execute(f"SELECT id, name, zh, cat, posts, nsfw FROM tags WHERE id IN ({','.join('?' * len(part))})", part):
+                got[r["id"]] = with_zh({k: r[k] for k in ("name", "zh", "cat", "posts", "nsfw")})
+    finally:
+        con.close()
+    return [got[i] for i in ids if i in got]
+
+
+def tag_browse(cat, q="", offset=0, limit=120, zh_only=True, sfw=True):
+    """一個分類的標籤，使用次數多的在前。zh_only：只要有中文的；sfw：不要標成 NSFW 的；q：名稱（空白當底線）或中文含這幾個字。
+    回傳 {cats: [{cat, n}]（照目前的篩選算張數）, items, more（後面還有）, total（沒有 q 時這個分類符合篩選的數量）}"""
+    if not TAGS_DB.exists():
+        return {"cats": [], "items": [], "more": False, "total": 0}
+    idx = _browse_index()
+    col = (1 if zh_only else 0) + (2 if sfw else 0)
+    cats = [{"cat": c, "n": idx["counts"][c][[0, 1, 2, 3][col]]} for c in BROWSE_CATS if c in idx["counts"]]
+    flags = idx["flags"]
+    ok = [rid for rid in idx["cats"].get(cat, ()) if (not zh_only or flags[rid] & HAS_ZH) and (not sfw or not flags[rid] & IS_NSFW)]
+    offset, limit = max(0, int(offset)), max(1, min(500, int(limit)))
+    q = (q or "").strip()
+    if not q:
+        return {"cats": cats, "items": _rows(ok[offset:offset + limit]), "more": len(ok) > offset + limit, "total": len(ok)}
+    # 先找出符合的 id 再跟這個分類取交集（一批批讀名稱比對的話，在八萬多個畫師裡找要 1.7 秒）：
+    # 中文用中文搜尋的索引（疊加檔清掉的不算），英文用名稱的 LIKE（空白當底線，% _ 跳脫）
+    match = set()
+    con = sqlite3.connect(f"file:{TAGS_DB}?mode=ro", uri=True)
+    try:
+        if CJK.search(q):
+            names = list({n for z, n, _, _ in _zh_index() if q in z})
+            for i in range(0, len(names), 500):
+                part = names[i:i + 500]
+                match.update(r[0] for r in con.execute(f"SELECT id FROM tags WHERE name IN ({','.join('?' * len(part))})", part))
+        else:
+            like = "%" + q.lower().replace(" ", "_").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            match.update(r[0] for r in con.execute("SELECT id FROM tags WHERE name LIKE ? ESCAPE '\\'", (like,)))
+    finally:
+        con.close()
+    hits = [rid for rid in ok if rid in match]
+    return {"cats": cats, "items": _rows(hits[offset:offset + limit]), "more": len(hits) > offset + limit, "total": len(hits)}
+
+
+def tag_top(cat, top=300, sfw=True):
+    """提示詞的「隨機」用：一個內建分類最常用的前 top 個標籤名稱（sfw：先排除 NSFW 再取前 top 個）。
+    不收 RANDOM_CATS 以外的分類。從整個分類抽會抽到很冷門、看不懂的詞，所以只從常用的裡面抽"""
+    if cat not in RANDOM_CATS or not TAGS_DB.exists():
+        return []
+    idx = _browse_index()
+    flags = idx["flags"]
+    ok = [rid for rid in idx["cats"].get(cat, ()) if not (sfw and flags[rid] & IS_NSFW)][:max(1, int(top))]
+    return [r["name"] for r in _rows(ok)]
+
+
 def tag_lookup(names, limit=400):
     """一次查一批標籤的分類與中文（標籤模式的顏色用）。
 
@@ -240,6 +453,23 @@ def tag_lookup(names, limit=400):
 
 
 _LORA_TAG = re.compile(r"<lora:([^:>]+?)(?::([-\d.]+))?>", re.I)
+
+
+def strip_comments(text):
+    """# 到行尾是註解（跟 core/template.py 的 _re_comment 一樣），生成前一律拿掉（2026-11-17，使用者決定）。
+    以前只有提示詞有動態語法、前端送去展開時才拿掉；一般的提示詞、負面提示詞連 # 和註解的字都會送去編碼，跟手冊寫的「不會送出」不符。
+    只動有 # 的行：拿掉 # 到行尾與它前面的空白，拿掉之後空了的那行連換行一起拿掉（當作沒寫過那行）；
+    沒有 # 的原樣傳回（出圖逐位元相同）。不是字串的原樣傳回，交給後面照舊處理"""
+    if not isinstance(text, str) or "#" not in text:
+        return text
+    out = []
+    for line in text.split("\n"):
+        if "#" in line:
+            line = line[:line.index("#")].rstrip()
+            if not line.strip():
+                continue
+        out.append(line)
+    return "\n".join(out)
 
 # 動態語法的標記。有這些的話，token 計數量到的是**模板**而不是實際送去
 # 編碼的字串——展開之後每一則的長度都不一樣（見 core/template.py）。

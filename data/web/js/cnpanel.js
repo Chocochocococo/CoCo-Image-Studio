@@ -3,7 +3,8 @@
 //   控制的種類：姿勢、深度、線稿、Canny 輪廓、軟邊緣、Tile；參考圖是一般的圖（自動抽出姿勢、算深度…）還是已經是控制圖
 //   模型：union／promax 什麼種類都能用；一般的 ControlNet 只管一種（從檔名猜，猜不到的都列）
 //   強度、作用的步數範圍（從幾 % 到幾 %）、尺寸不同時裁切或整張放進
-// 「看處理結果」照目前的生成大小做一次前處理給你看（抽到幾個人）。下面是模型：可以下載的（union、DWPose、深度）
+// 「看處理結果」照目前的生成大小做一次前處理給你看（抽到幾個人）；看過之後可以「另存處理結果」（原尺寸存進圖庫，
+// 之後輸入選「姿勢圖」「深度圖」…直接用，等於自己的姿勢庫；沒經過處理的已是控制圖與 Tile 不需要）。下面是模型：可以下載的（union、DWPose、深度）
 // 與模型總資料夾裡找到的。設定存在 settings.json 的 CONTROLNETS（生成台的設定，排程的快照也會帶上）。
 // 伺服器那邊在 server/controlnet.py，生成在 core/controlnet_run.py。
 
@@ -19,7 +20,10 @@ const TYPES = ["pose", "depth", "lineart", "canny", "softedge", "tile"];
 const AUTO = {pose: "dwpose", depth: "depth", lineart: "lineart", canny: "canny", softedge: "softedge", tile: "tile"};
 const NEED = {dwpose: "dwpose", depth: "depth"};
 const MAX = 3;
-const CP = {el: null, st: null, sel: 0, prev: new Map(), poll: 0, back: null, msg: ""};
+const CP = {el: null, st: null, sel: 0, prev: new Map(), poll: 0, back: null, msg: "", ok: "", saving: false};
+// 前處理的設定（看處理結果、另存處理結果送一樣的，存下來的才會是看到的那張）
+const prepBody = (u, s) => ({src: u.src, type: u.type, prep: u.prep, resize: u.resize, low: u.low, high: u.high, width: s.WIDTH, height: s.HEIGHT});
+const savable = u => !!u.prep && u.prep !== "none" && u.prep !== "tile";
 
 const units = () => (genSettings()?.CONTROLNETS || []).map(u => ({...u}));
 const save = list => { setGen("CONTROLNETS", list); };
@@ -94,6 +98,7 @@ function update(i, patch, keepPreview = false) {
   list[i] = {...list[i], ...patch};
   save(list);
   if (!keepPreview) CP.prev.delete(i);
+  CP.ok = "";
   draw();
 }
 
@@ -182,7 +187,10 @@ function unitEditor(u, i) {
       }})}}),
       h("button.pill", {type: "button", "data-i18n": "cn.fromFile", on: {click: () => file.click()}}), file,
       h("span.sp"),
-      h("button.pill", {type: "button", "data-i18n": "cn.preview", disabled: !u.src, on: {click: () => preview(i)}})),
+      h("button.pill", {type: "button", "data-i18n": "cn.preview", disabled: !u.src, on: {click: () => preview(i)}}),
+      // 先看過（預覽還是目前的設定）才能存：存的就是看到的那張
+      savable(u) ? h("button.pill", {type: "button", "data-i18n": CP.saving ? "cn.saving" : "cn.saveMap", "data-i18n-title": "cn.saveMapHint",
+                                      disabled: !prev?.png || CP.saving, on: {click: () => saveMap(i)}}) : null),
     h("p.hint", {"data-i18n": "cn.fromExplore"}),
     h("div.rflab.cnrow", {}, h("span.dim", {"data-i18n": "cn.type"}), h("span.sp"),
       seg("cn.type", TYPES, k => u.type === k, k => ({"data-i18n": `cn.type.${k}`}), k => {
@@ -211,6 +219,7 @@ function unitEditor(u, i) {
     u.type === "canny" && u.prep !== "none" ? slider("cn.low", u.low ?? 100, 1, 254, 1, v => String(v), v => update(i, {low: v})) : null,
     u.type === "canny" && u.prep !== "none" ? slider("cn.high", u.high ?? 200, 2, 255, 1, v => String(v), v => update(i, {high: v})) : null,
     CP.msg ? h("p.hint.warn", {text: CP.msg}) : null,
+    CP.ok ? h("p.hint", {role: "status", text: CP.ok}) : null,
   ].filter(Boolean));
 }
 
@@ -226,11 +235,25 @@ async function preview(i) {
   const u = units()[i], s = genSettings() || {};
   if (!u?.src) return;
   CP.msg = "";
+  CP.ok = "";
   CP.prev.set(i, {loading: true});
   draw();
-  const d = await post("/api/controlnet/preview", {src: u.src, type: u.type, prep: u.prep, resize: u.resize, low: u.low, high: u.high,
-                                                  width: s.WIDTH, height: s.HEIGHT}).catch(e => ({error: e.message}));
+  const d = await post("/api/controlnet/preview", prepBody(u, s)).catch(e => ({error: e.message}));
   if (d.error) { CP.prev.delete(i); CP.msg = d.error; } else CP.prev.set(i, d);
+  draw();
+}
+
+// 另存處理結果：同一組設定再做一次，原尺寸（目前的生成大小）存進圖庫
+async function saveMap(i) {
+  const u = units()[i], s = genSettings() || {};
+  if (!u?.src || CP.saving) return;
+  CP.msg = "";
+  CP.ok = "";
+  CP.saving = true;
+  draw();
+  const d = await post("/api/controlnet/savemap", prepBody(u, s)).catch(e => ({error: e.message}));
+  CP.saving = false;
+  if (d.error) CP.msg = d.error; else CP.ok = t("cn.saved", {name: d.filename});
   draw();
 }
 

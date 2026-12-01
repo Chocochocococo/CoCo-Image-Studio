@@ -156,15 +156,15 @@ def train(cfg):
     rng = random.Random(int(c["seed"]))
     torch.manual_seed(int(c["seed"]))
 
-    imgs = S.list_images(c["dataset"])
-    if not imgs:
+    items = S.load_items(c)
+    if not items:
         raise ValueError(i18n.tr("eng.t.noImages"))
-    items = [{"path": str(p), "caption": S.read_caption(p)} for p in imgs]
     no_cap = sum(1 for it in items if not it["caption"])
     if no_cap:
         S.log(i18n.tr("eng.t.noCaption", n=no_cap), "warn")
-    per_epoch, total = S.plan_steps(len(items), int(c["repeats"]), int(c["epochs"]), int(c["batch"]))
-    S.log(i18n.tr("eng.t.plan", n=len(items), repeats=c['repeats'], epochs=c['epochs'], batch=c['batch'], total=total))
+    seen = len(S.epoch_order(items))
+    per_epoch, total = S.plan_steps(seen, int(c["epochs"]), int(c["batch"]))
+    S.log(i18n.tr("eng.t.plan", n=len(items), seen=seen, epochs=c['epochs'], batch=c['batch'], total=total))
 
     t0 = time.time()
     S.log(i18n.tr("eng.t.loading"))
@@ -255,7 +255,7 @@ def train(cfg):
 
     for epoch in range(start_epoch, int(c["epochs"]) + 1):
         if batches is None:
-            order = [i for i in range(len(items)) for _ in range(int(c["repeats"]))]
+            order = S.epoch_order(items)
             rng.shuffle(order)
             batches, pending = [], {}
             for i in order:

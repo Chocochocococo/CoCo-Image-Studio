@@ -8,6 +8,7 @@
 """
 
 import json
+import os
 import re
 import time
 import urllib.error
@@ -22,6 +23,27 @@ TIMEOUT = 10
 _TOKEN = {"v": None}
 
 
+def library_of(path):
+    """path 在哪個 Eagle 檔案庫裡（就是檔案庫本身也算）→ 檔案庫的 Path；不在任何檔案庫裡回 None。
+    認法跟探索一樣（explore.eagle_info）：名字 .library 結尾、裡面有 metadata.json 與 images。
+    CoCo 不直接動 Eagle 的檔案：圖庫的搬移、刪除，以及搬進、複製進去，都先用這個擋（Eagle 的資料夾是它自己記的，
+    直接動檔案會讓 Eagle 的資料對不上）；丟回收桶改交給 Eagle 丟進它自己的垃圾桶（trash_items）"""
+    try:
+        p = Path(str(path or "").strip().strip('"'))
+    except (TypeError, ValueError):
+        return None
+    if not str(p) or not p.is_absolute():
+        return None
+    for d in (p, *p.parents):
+        if d.name.lower().endswith(".library"):
+            try:
+                if (d / "metadata.json").is_file() and (d / "images").is_dir():
+                    return d
+            except OSError:
+                return None
+    return None
+
+
 def _call(path, body=None, token=True):
     """呼叫 Eagle 的 API → data；Eagle 沒開回 None；Eagle 回錯誤丟 RuntimeError。
     連不上先再試一次（實測 Eagle 偶爾一下子沒回應，不要因此就說它沒開）"""
@@ -32,7 +54,8 @@ def _call(path, body=None, token=True):
     return got
 
 
-def _call_once(path, body=None, token=True):
+def _call_once(path, body=None, token=True, raw=False):
+    """raw：回傳整個回應（moveToTrash 成功時只有 {"status": "success"}，沒有 data，跟「Eagle 沒開」的 None 分不出來）"""
     q = {}
     if token and _TOKEN["v"]:
         q["token"] = _TOKEN["v"]
@@ -49,7 +72,7 @@ def _call_once(path, body=None, token=True):
         return None
     if d.get("status") != "success":
         raise RuntimeError(str(d.get("message") or d.get("data") or tr("srv.eg.err")))
-    return d.get("data")
+    return d if raw else d.get("data")
 
 
 def _ensure_token():
@@ -103,6 +126,43 @@ def prompt_tags(prompt, skip=""):
             seen.add(tag_key(t))
             out.append(t)
     return out
+
+
+def same_path(a, b):
+    """兩個路徑是不是同一個（大小寫、斜線方向不算差別）"""
+    try:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    except (TypeError, ValueError):
+        return False
+
+
+def trash_items(lib, eids):
+    """把 Eagle 檔案庫 lib 裡的這幾項（Eagle 的 id）丟進 Eagle 自己的垃圾桶（POST /api/item/moveToTrash，在 Eagle 裡可以還原；
+    使用者要求 2026-11-25）。CoCo 不直接動 Eagle 的檔案，一律交給 Eagle。
+    Eagle 的 API 只動「目前開著的那個檔案庫」：開的不是 lib 就不做（免得丟到別的檔案庫裡同 id 的東西）。
+    回傳 None（成功）或給使用者看的錯誤"""
+    name = Path(lib).name.rsplit(".library", 1)[0]
+    body = {"itemIds": [str(e) for e in eids]}
+    try:
+        if not _ensure_token():
+            return tr("srv.eg.trashNotRunning")
+        cur = ((_call("/api/library/info") or {}).get("library") or {}).get("path") or ""
+        if not cur:
+            return tr("srv.eg.trashNotRunning")
+        if not same_path(cur, lib):
+            return tr("srv.eg.otherLib", name=name)
+        try:
+            got = _call_once("/api/item/moveToTrash", body, raw=True)
+        except RuntimeError:
+            _TOKEN["v"] = None                      # 金鑰可能換過：重拿一次再試
+            if not _ensure_token():
+                return tr("srv.eg.trashNotRunning")
+            got = _call_once("/api/item/moveToTrash", body, raw=True)
+        if got is None:
+            return tr("srv.eg.trashNotRunning")
+    except RuntimeError as e:
+        return tr("srv.eg.trashFail", e=e)
+    return None
 
 
 def saved_before(con, path):

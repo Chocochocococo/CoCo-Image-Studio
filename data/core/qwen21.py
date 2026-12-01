@@ -518,9 +518,9 @@ def _te_weights(raw):
     return out, quant, visual
 
 
-def set_fast(pipe, on, log=print):
+def set_fast(pipe, on, log=print, label="Qwen Image 2.1"):
     """主模型的 int8 層要不要直接用 int8 算（W8A8）。載入時一律開（finish）；不用重新載入，下一張生效。
-    回傳實際有沒有開"""
+    回傳實際有沒有開。MOSS-Image 的 int8 檔也用這個（label 是紀錄裡的模型名稱）"""
     lin, _ = int8_classes()
     layers = [m for m in pipe.transformer.modules() if isinstance(m, lin)]
     if not layers:
@@ -532,7 +532,7 @@ def set_fast(pipe, on, log=print):
         for m in layers:
             m._coco_fast = fast
         pipe._coco_int8_fast = fast
-        log(i18n.tr("eng.q.mainMode", mode=i18n.tr("eng.q.fast") if fast else i18n.tr("eng.q.slow")))
+        log(i18n.tr("eng.q.mainMode", label=label, mode=i18n.tr("eng.q.fast") if fast else i18n.tr("eng.q.slow")))
     pipe._coco_weights = "int8 W8A8" if fast else "int8"
     return fast
 
@@ -900,16 +900,18 @@ def _room_for_decode(pipe, px, log):
     need = DECODE_PER_MP * px / 1e6
     if free >= need:
         return
-    parked, freed = [], 0
+    # 先登記再搬（R75）：搬到一半失敗時，已經挪開的也在清單裡，下一張照樣搬得回來（_restore_blocks）
+    parked = pipe._coco_parked_blocks = list(getattr(pipe, "_coco_parked_blocks", None) or [])
+    moved, freed = 0, 0
     for blk in reversed(tr.transformer_blocks):
         if free + freed >= need:
             break
-        blk.to("cpu")
         parked.append(blk)
+        blk.to("cpu")
+        moved += 1
         freed += Z._bytes(blk)
     torch.cuda.empty_cache()
-    pipe._coco_parked_blocks = parked
-    log(i18n.tr("eng.q.park", n=len(parked), free=f"{free / 2 ** 30:.1f}", need=f"{need / 2 ** 30:.1f}"))
+    log(i18n.tr("eng.q.park", n=moved, free=f"{free / 2 ** 30:.1f}", need=f"{need / 2 ** 30:.1f}"))
 
 
 def _restore_blocks(pipe):
@@ -921,6 +923,46 @@ def _restore_blocks(pipe):
 
 def _snap(v):
     return max(MULTIPLE * 4, -(-int(v) // MULTIPLE) * MULTIPLE)
+
+
+EDIT_PX = 1024 * 1024        # 官方管線把條件圖縮到 output_resolution²（預設 1024）
+
+
+def _edit_dims(ratio):
+    """官方管線的 calculate_dimensions：面積約 EDIT_PX、各自四捨五入到 32 的倍數"""
+    w = math.sqrt(EDIT_PX * ratio)
+    return round(w / 32) * 32, round(w / ratio / 32) * 32
+
+
+def edit_work(ratio):
+    """用指示修圖只改塗到的地方時畫多大（inpaint.plan_edit）：跟官方縮放條件圖的結果一樣大，
+    裁出來的那塊當條件圖時就不會再被縮放。取整後的比例再算一次，算到不變為止"""
+    w, h = _edit_dims(ratio)
+    for _ in range(8):
+        nxt = _edit_dims(w / h)
+        if nxt == (w, h):
+            break
+        w, h = nxt
+    return w, h
+
+
+def _open(f):
+    """條件圖：檔案路徑，或已經裁好的圖（只改塗到的地方時，pipeline._inpaint 傳進來的）"""
+    from PIL import Image
+    if isinstance(f, Image.Image):
+        return f
+    im = Image.open(f)
+    im.load()
+    return im
+
+
+def _edit_key(f):
+    """提示詞編碼的快取鍵：檔案看路徑與修改時間；裁好的圖看內容（同一張原圖換了範圍就是另一張條件圖）"""
+    from PIL import Image
+    if isinstance(f, Image.Image):
+        import hashlib
+        return ("image", f.size, f.mode, hashlib.md5(f.tobytes()).hexdigest())
+    return str(f), Path(f).stat().st_mtime
 
 
 def generate(pipe, req, on_step=None, log=print):
@@ -950,7 +992,7 @@ def generate(pipe, req, on_step=None, log=print):
     prompt, negative = Z._clean(req.get("prompt", "")), Z._clean(req.get("negative", ""))
     if prompt != (req.get("prompt") or "").strip():
         log(i18n.tr("eng.noWeightSyntax", model="Qwen Image 2.1"))
-    pos, neg = (None, None) if req.get("edit_image") else encode(pipe, prompt, negative, use_cfg, log)
+    pos, neg = (None, None) if req.get("edit_image") is not None else encode(pipe, prompt, negative, use_cfg, log)
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()                     # 上一張解碼留著的還回去（不然剩下的空間看起來是 0）
@@ -968,19 +1010,21 @@ def generate(pipe, req, on_step=None, log=print):
     shift = effective_shift(getattr(pipe, "_coco_q21_shift", SHIFT), w, h)
     sig = sigmas(steps, shift)
     extra, restore = {}, None
-    if req.get("edit_image"):
+    if req.get("edit_image") is not None:
         # 條件圖：正在修的這張是圖1，其他參考圖接在後面（圖2、圖3），提示詞可以用「圖1」「圖2」指（官方的模板每張前面有 <imageN>）
-        files = [Path(req["edit_image"]), *(Path(f) for f in (req.get("edit_refs") or []))]
-        conds = []
-        for f in files:
-            im = Image.open(f)
-            im.load()
-            conds.append(im)
-        pipe._coco_edit_key = tuple((str(f), f.stat().st_mtime) for f in files)
+        files = [req["edit_image"], *(req.get("edit_refs") or [])]
+        conds = [_open(f) for f in files]
+        pipe._coco_edit_key = tuple(_edit_key(f) for f in files)
         pipe._coco_log = log
-        log(i18n.tr("eng.editFrom", model="Qwen Image 2.1", name=files[0].name, w=conds[0].width, h=conds[0].height)
-            + (i18n.tr("eng.editRefs", names=i18n.join(f.name for f in files[1:])) if len(files) > 1 else ""))
+        name = req.get("_edit_name") or Path(files[0]).name
+        log(i18n.tr("eng.editFrom", model="Qwen Image 2.1", name=name, w=conds[0].width, h=conds[0].height)
+            + (i18n.tr("eng.editRefs", names=i18n.join(Path(f).name for f in files[1:])) if len(files) > 1 else ""))
         extra = {"image": conds}
+        if req.get("_mask") is not None:
+            # 只改塗到的地方（pipeline._inpaint）：裁出來的那塊同時是起點，strength 1 從純雜訊畫，
+            # 每一步把範圍外換回原圖（跟局部重繪同一套，紀錄由 _inpaint 寫）
+            latents, sig, steps, restore = _prepare_img2img(pipe, req, generator, w, h, shift, lambda *a: None)
+            extra["latents"] = latents
     elif req.get("init_image"):
         latents, sig, steps, restore = _prepare_img2img(pipe, req, generator, w, h, shift, log)
         extra = {"latents": latents}

@@ -74,7 +74,7 @@ UI_DEFAULT = {"fs": 1.0, "colw": 260, "genw": 190, "recent": [],
               "vchips": False,
               # 精修頁：目前的底圖（圖庫 id，0＝還沒選）與修改幅度
               "rsrc": 0, "rstrength": 0.5,
-              # 精修頁：方式（whole／inpaint）、局部重繪的修改幅度、筆刷、工具、範圍、邊緣柔化
+              # 精修頁：方式（whole／sketch／inpaint…）、局部重繪的修改幅度、筆刷、工具、範圍、邊緣柔化
               "rmode": "whole", "rinstrength": 0.65, "rrmstrength": 0.85, "rbrush": 48, "rtool": "brush", "rarea": "whole", "rblur": 8,
               # 精修頁：遮罩工具是塗還是擦（每種工具共用）、局部重繪的起點（original／fill＝先抹掉，移除東西用）
               "rerase": False, "rfill": "original",
@@ -92,6 +92,13 @@ UI_DEFAULT = {"fs": 1.0, "colw": 260, "genw": 190, "recent": [],
               "rout": {}, "rostrength": 0.9,
               # 精修頁：用 Qwen 修圖的模型、大小（src／mp1）、步數、CFG、取樣器（沒選過的用官方建議）
               "redit": {},
+              # 精修頁：手稿的修改幅度、上次開的空白畫布（{w, h, bg}；沒開過照生成台現在的大小、白底）
+              "rskstrength": 0.9, "rsk": {},
+              # 精修頁：手稿用 Anima 時的修改幅度（Anima 有自己的三段 0.85／0.88／0.91，各記各的；web/js/refine.js 的 ARCH_LEVELS）
+              "rskstrength_anima": 0.88,
+              # 精修頁：手稿的工具（brush／eraser／picker／形狀）、筆刷（照輸出頁的 ebrush：顏色、大小、不透明度、硬度、筆壓）、
+              # 形狀是塗還是擦（跟局部重繪的遮罩分開記）
+              "rsktool": "brush", "rskbrush": {}, "rskerase": False,
               # 批次精修：上次選的方式（face／upscale／rembg）
               "rbatch": "face",
               # 生成台：使用者自己存的常用尺寸 [[寬, 高], …]
@@ -120,10 +127,15 @@ UI_DEFAULT = {"fs": 1.0, "colw": 260, "genw": 190, "recent": [],
               "ekradir": "",
               # 工作室最後開的那一步（頂端的「工作室」連結指到這裡）
               "laststep": "generate",
-              # 訓練空間的資料集：最後開的資料夾、描述換圖時自動翻譯、左欄收起來
-              "dsdir": "", "dstrans": False, "dsfold": False,
+              # 訓練空間的資料集：最後開的資料夾、描述換圖時自動翻譯、左欄收起來、搬到別的資料集時上次選搬移還是複製
+              "dsdir": "", "dstrans": False, "dsfold": False, "dsxmode": "copy",
               # 訓練空間最後開的那一步（頂端的「訓練」連結指到這裡）
-              "trainstep": "datasets"}
+              "trainstep": "datasets",
+              # 有新版時的提示按 × 略過的版本（web/js/update.js；出更新的版本會再提示）
+              "updateSkip": "",
+              # 提示詞的「隨機」（web/js/randprompt.js）：沒勾的自訂分類 off、勾了的內建分類 bon、各抽幾個 n {分類 id: 數量}、
+              # 排除 NSFW sfw、一次幾組 sets、內建分類從前幾個抽 top、結果用標籤顯示 chips
+              "rand": {}}
 
 
 def load_ui():
@@ -167,7 +179,7 @@ API_TOKEN = secrets.token_urlsafe(32)
 # 模板一次最多可存 3000 則提示詞，1 MiB 會截掉合法批次；仍需有明確上限，
 # 避免 localhost 被錯誤請求一次吃進無界記憶體。
 MAX_REQUEST_BODY = 8 * 1024 * 1024
-# 06 輸出的請求（圖層、合併的圖、.kra）一次可能好幾張大 PNG：放寬到 1 GB
+# 06 輸出的請求（圖層、合併的圖、.kra）一次可能好幾張大 PNG：放寬到 1 GB；從電腦開啟的圖（/api/import/）也是
 EDIT_REQUEST_BODY = 1024 * 1024 * 1024
 
 _RES_EXT = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf")

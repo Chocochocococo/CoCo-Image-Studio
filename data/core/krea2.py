@@ -12,7 +12,8 @@ VAE 與文字編碼器要另外選：
 **fp8。** 官方給 ComfyUI 的檔案是 scaled fp8（權重 float8 × 每個矩陣一個比例），12B 的主模型 13 GB。
 載入時不還原（還原成 bf16 要 24 GB，32 GB 的電腦放不下），算的時候一層一層還原（ScaledFP8Linear），
 結果跟先整個還原成 bf16 逐位元相同。文字編碼器也一樣（4.4 GB，還原要 8 GB）。
-主模型的 NVFP4 版（4 位元）也能用（Nvfp4Linear）。官方另外的 int8、mxfp8 版還不支援：載入前只看檔頭就擋下（check_quant）。
+主模型的 NVFP4 版（4 位元）也能用（Nvfp4Linear）。int8＋convrot（官方的 int8 版、別人微調後量化的；2026-11-25）主模型與文字編碼器都能用，
+沿用 Qwen Image 2.1 的 Int8Linear（主模型直接用 int8 算，文字編碼器先還原再算）。mxfp8 版還不支援：載入前只看檔頭就擋下（check_quant）。
 
 **記憶體。** 跟 Z-Image 同一套（zimage.place）：文字編碼器直接映射檔案、不讀進系統記憶體，編碼時才搬上顯示卡
 （RTX 5080、1024×1344：系統記憶體峰值 18.1 → 15.5 GB，編碼 1.7 → 0.9 秒）；主模型放得下就整個放，放不下就邊算邊搬。
@@ -194,11 +195,20 @@ def fp8_linear():
         class LowRankLinear(torch.nn.Linear):
             """量化存放的線性層共用的部分：LoRA 不併進權重（fp8 只有 3 位元、NVFP4 只有 1 位元的精度，
             小小的變化量捨入後大多不見），另外走一條低秩的路：y = Wx + up·(down·x)，up 已經乘好強度。
-            子類別的 _compute 算 Wx"""
+            子類別的 _compute 算 Wx。
+            _coco_addmm（MOSS-Image 的較快的運算，moss.use_fused 設）：up 那一步直接加進 Wx（addmm_，少一次捨入、少一個加法；
+            2026-11-15 RTX 5080 MOSS-Image 修圖一次前向 385 → 368 毫秒）。沒設的照原本，逐位元不變"""
             _coco_lora = ()
+            _coco_addmm = False
 
             def forward(self, x):
                 y = self._compute(x)
+                if self._coco_addmm and self._coco_lora and y.is_contiguous() and not torch.is_grad_enabled():
+                    flat = y.view(-1, y.shape[-1])
+                    for down, up in self._coco_lora:
+                        h = F.linear(x, down.to(device=x.device, dtype=x.dtype))
+                        flat.addmm_(h.reshape(-1, h.shape[-1]), up.to(device=x.device, dtype=x.dtype).t())
+                    return y
                 for down, up in self._coco_lora:
                     y = y + F.linear(F.linear(x, down.to(device=x.device, dtype=x.dtype)),
                                      up.to(device=x.device, dtype=x.dtype))
@@ -287,11 +297,12 @@ def _check_fp4(keys, what):
         raise RuntimeError(i18n.tr("eng.fp4", what=what, alt=i18n.tr("eng.alt.fp8bf16")))
 
 
-# ComfyUI 的量化格式（comfy/quant_ops.py 的 QUANT_ALGOS）：主模型認得 scaled fp8 與 NVFP4，文字編碼器只認得 fp8。
+# ComfyUI 的量化格式（comfy/quant_ops.py 的 QUANT_ALGOS）：主模型認得 scaled fp8、NVFP4 與 int8，文字編碼器認得 fp8 與 int8。
 # 官方的 Krea 2 另外有 int8（int8_tensorwise＋convrot）與 mxfp8 版；不擋的話 int8 會靜靜載入、生成時才出看不懂的型別錯誤，
-# mxfp8 的分塊比例被當成每列的比例乘，載入時出形狀錯誤，而且都是讀完整個 13 GB 才出錯
-QUANT_OK = {"float8_e4m3fn", "float8_e5m2", "nvfp4"}
-QUANT_OK_TE = {"float8_e4m3fn", "float8_e5m2"}
+# mxfp8 的分塊比例被當成每列的比例乘，載入時出形狀錯誤，而且都是讀完整個 13 GB 才出錯。
+# 文字編碼器的 int8（別人量化的 Qwen3-VL 4B，跟 Qwen Image 2.1 的 qwen3vl_8b_int8_convrot 同一種格式）沿用 qwen21 的 Int8Linear
+QUANT_OK = {"float8_e4m3fn", "float8_e5m2", "nvfp4", "int8_tensorwise"}
+QUANT_OK_TE = {"float8_e4m3fn", "float8_e5m2", "int8_tensorwise"}
 _QUANT_LABEL = {"int8_tensorwise": "int8", "mxfp8": "mxfp8", "nvfp4": "NVFP4", "convrot_w4a4": "W4A4",
                 "asym_w4a8_int8": "W4A8", "w6a8_int8": "W6A8"}
 
@@ -497,14 +508,34 @@ def _te_weights(raw):
     return out, visual
 
 
+def _q21():
+    try:
+        from core import qwen21
+    except ImportError:
+        import qwen21
+    return qwen21
+
+
 def text_encoder_from(te_path, dtype, dim, log=print):
-    """Qwen3-VL 4B 的文字部分。權重直接映射檔案（zimage._mapped），fp8 的層照原樣存放，不另外讀進系統記憶體。
-    編碼時才搬上顯示卡（zimage._to）"""
+    """Qwen3-VL 4B 的文字部分。權重直接映射檔案（zimage._mapped），量化的層照原樣存放，不另外讀進系統記憶體。
+    編碼時才搬上顯示卡（zimage._to）。官方的 fp8 用 ScaledFP8Linear；int8（＋convrot，別人量化的版本）
+    沿用 Qwen Image 2.1 的 Int8Linear（一次只編一句，先還原再算，跟 Qwen Image 2.1 的文字編碼器一樣）。
+    int8 與 fp8 混在同一個檔的不收：int8 那套不會乘 fp8 的比例，會靜靜算錯"""
+    import torch
     from transformers import Qwen3VLTextModel
     check_quant(te_path, i18n.tr("eng.lbl.te"), QUANT_OK_TE, i18n.tr("eng.alt.fp8bf16"))
     raw, mm = _z()._mapped(te_path)
     _check_fp4(raw, i18n.tr("eng.lbl.te"))
-    sd, visual = _te_weights(raw)
+    text = [v.dtype for k, v in raw.items() if not k.startswith(("model.visual.", "visual."))]
+    int8 = torch.int8 in text
+    if int8 and set(text) & _fp8_dtypes():
+        raise RuntimeError(i18n.tr("eng.quantUnsupported", what=i18n.tr("eng.lbl.te"), label="int8＋fp8",
+                                   alt=i18n.tr("eng.alt.fp8bf16")))
+    if int8:
+        Q = _q21()
+        sd, quant, visual = Q._te_weights(raw)
+    else:
+        sd, visual = _te_weights(raw)
     del raw
     if "embed_tokens.weight" not in sd:
         raise RuntimeError(i18n.tr("eng.notQwen3vl", name=Path(te_path).name))
@@ -512,16 +543,57 @@ def text_encoder_from(te_path, dtype, dim, log=print):
         raise RuntimeError(i18n.tr("eng.teDim", got=sd['embed_tokens.weight'].shape[1], want=dim, model="Krea 2", te="Qwen3-VL 4B"))
     if not visual:
         log("[!] " + i18n.tr("eng.noVision", model="Krea 2", te="Qwen3-VL 4B", hint=i18n.tr("eng.k.noVisionHint")))
-    te, _ = _build(Qwen3VLTextModel, _qwen3vl_config(sd), sd, dtype, "　text_encoder", log)
+    if int8:
+        te, _ = Q._build(Qwen3VLTextModel, _qwen3vl_config(sd), sd, quant, dtype, "　text_encoder", log)
+    else:
+        te, _ = _build(Qwen3VLTextModel, _qwen3vl_config(sd), sd, dtype, "　text_encoder", log)
     te._coco_mapped, te._coco_file = True, (mm, str(te_path))
     return te.eval()
+
+
+def _int8_of(raw, what):
+    """權重裡有沒有 int8（ComfyUI 的 int8_tensorwise）。跟 fp8（含 NVFP4 的 fp8 分塊比例）混在同一個檔的不收：
+    int8 那套不乘 fp8 的比例，會靜靜算錯"""
+    import torch
+    dts = {v.dtype for v in raw.values()}
+    if torch.int8 not in dts:
+        return False
+    if dts & _fp8_dtypes():
+        raise RuntimeError(i18n.tr("eng.quantUnsupported", what=what, label="int8＋fp8", alt=i18n.tr("eng.alt.fp8nv")))
+    return True
+
+
+def _module_name(k):
+    """ComfyUI 的模組路徑（blocks.0.attn.wq）→ diffusers 的（transformer_blocks.0.attn.to_q）"""
+    k = k[len(PREFIX):] if k.startswith(PREFIX) else k
+    d = rename(k + ".weight")
+    return d[:-len(".weight")] if d else k
+
+
+def transformer_from(raw, dtype, mm_names=(), log=print):
+    """主模型（Krea 原始命名的權重）→ diffusers 的 Krea2Transformer2DModel。
+    回傳 (模型, 設定, 有沒有 fp8 的層, 直接用 fp8 算的層數, 是不是 int8)。
+    int8＋convrot（官方的 krea2_turbo_int8_convrot、別人微調後量化的；2026-11-25 使用者要求）沿用 Qwen Image 2.1 的
+    Int8Linear：權重不還原（12B 的 int8 約 11 GB），載入後一律直接用 int8 算（W8A8，set_fast）"""
+    from diffusers import Krea2Transformer2DModel
+    int8 = _int8_of(raw, i18n.tr("eng.lbl.main"))
+    quant = _q21().quant_info(raw, _module_name) if int8 else None
+    sd = convert(raw)
+    tcfg = _transformer_config(sd)
+    log("　" + i18n.tr("eng.tf3", layers=tcfg['num_layers'], heads=tcfg['num_attention_heads'], dim=tcfg['num_attention_heads'] * tcfg['attention_head_dim']))
+    if int8:
+        transformer, _ = _q21()._build(Krea2Transformer2DModel, tcfg, sd, quant, dtype, "　transformer", log)
+        return transformer, tcfg, False, 0, True
+    transformer, is_fp8 = _build(Krea2Transformer2DModel, tcfg, sd, dtype, "　transformer", log)
+    direct = enable_fp8_mm(transformer, mm_names, log) if is_fp8 else 0
+    return transformer, tcfg, is_fp8, direct, False
 
 
 def load(model_path, vae_path, te_path, log=print, dtype=None, fp8=False):
     import json
     import inspect
     import torch
-    from diffusers import AutoencoderKLQwenImage, FlowMatchEulerDiscreteScheduler, Krea2Transformer2DModel
+    from diffusers import AutoencoderKLQwenImage, FlowMatchEulerDiscreteScheduler
     from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
     from safetensors.torch import load_file
     from transformers import Qwen2Tokenizer
@@ -544,14 +616,9 @@ def load(model_path, vae_path, te_path, log=print, dtype=None, fp8=False):
     from safetensors import safe_open
     with safe_open(str(model_path), framework="pt") as f:
         mm_names = fp8_mm_layers(f.metadata())
-    sd = convert(raw)
+    transformer, tcfg, is_fp8, direct, int8 = transformer_from(raw, dtype, mm_names, log)
     del raw
-    tcfg = _transformer_config(sd)
-    log("　" + i18n.tr("eng.tf3", layers=tcfg['num_layers'], heads=tcfg['num_attention_heads'], dim=tcfg['num_attention_heads'] * tcfg['attention_head_dim']))
-    transformer, is_fp8 = _build(Krea2Transformer2DModel, tcfg, sd, dtype, "　transformer", log)
-    del sd
-    direct = enable_fp8_mm(transformer, mm_names, log) if is_fp8 else 0
-    if fp8 and not is_fp8:
+    if fp8 and not is_fp8 and not int8:
         # bf16 的檔案：權重用 fp8 存、算的時候一層一層轉回 bf16（跟 Z-Image 的同一個設定）
         transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=dtype)
         is_fp8 = True
@@ -578,12 +645,20 @@ def load(model_path, vae_path, te_path, log=print, dtype=None, fp8=False):
                           vae=vae, text_encoder=text_encoder, tokenizer=tokenizer, transformer=transformer)
     pipe.set_progress_bar_config(disable=True)
     pipe.update_components = lambda **kw: pipe.register_modules(**kw)     # 取樣器沿用 Anima 那套（見 zimage.load）
-    pipe._coco_is_krea2 = True
-    pipe._coco_fp8 = is_fp8
-    pipe._coco_weights = weights_label(transformer, direct)
-    pipe._coco_embeds = None
+    finish(pipe, is_fp8, direct, int8, log)
     log("　" + i18n.tr("eng.assembled"))
     return pipe
+
+
+def finish(pipe, is_fp8, direct, int8, log=print):
+    """組裝好之後的狀態。int8 的主模型一律直接用 int8 算（跟 Qwen Image 2.1、MOSS-Image 一樣；
+    沒有 comfy_kitchen 時 set_fast 退回先還原再算、會說），圖的參數記 int8 W8A8"""
+    pipe._coco_is_krea2 = True
+    pipe._coco_fp8 = is_fp8
+    pipe._coco_weights = weights_label(pipe.transformer, direct)
+    pipe._coco_embeds = None
+    if int8:
+        _q21().set_fast(pipe, True, log, label="Krea 2")
 
 
 # ---------------------------------------------------------------- LoRA

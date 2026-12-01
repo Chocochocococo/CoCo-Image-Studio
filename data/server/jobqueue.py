@@ -87,8 +87,9 @@ def _label(data):
     return " ".join(str(p).split())[:120]
 
 
-def add(datas):
-    """加入好幾項（每項是生成台送出的內容）。先規劃一次：設定有問題的當場告訴使用者，也算出幾張"""
+def add(datas, by=""):
+    """加入好幾項（每項是生成台送出的內容）。先規劃一次：設定有問題的當場告訴使用者，也算出幾張。
+    by：誰加的（"ai"＝AI 助理，server/mcp.py；排程彈窗標「AI」）。API 送來的指定不了（handler 只傳 items）"""
     added, errors = [], []
     with _LOCK:
         d = _data()
@@ -106,6 +107,8 @@ def add(datas):
             it = {"id": secrets.token_hex(6), "added": time.time(), "label": _label(data),
                   "model": Path(str(plan["load"].get("model") or "")).stem, "size": [data.get("width"), data.get("height")],
                   "data": data, "total": len(plan["jobs"]), "done": 0, "failed": 0, "status": "waiting", "error": "", "files": []}
+            if by:
+                it["by"] = by
             d["items"].append(it)
             added.append(it["id"])
         _commit()

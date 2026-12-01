@@ -71,7 +71,7 @@ STATE = {"pipe": None, "cfg": {}, "loras": []}
 # 這些設定不需要重新載入模型，但每次 load 指令都必須更新；否則 UI 已切換，
 # worker 還會沿用第一次載模時的值。
 DYNAMIC_CFG = ("sampler", "schedule", "shift", "cond_mode",
-               "low_decode", "tile_vae")
+               "low_decode", "tile_vae", "moss_fast")
 
 # Windows 的管道預設用系統編碼（繁中是 cp950），寫中文會直接拋
 # UnicodeEncodeError 把整個行程弄死。強制 UTF-8。
@@ -106,6 +106,7 @@ def log(msg):
 def do_load(m):
     import pipeline as P
 
+    _release_tagger()                      # 每一批生圖都從這裡開始（模型沒換也會送）
     loras = [(str(p), float(w)) for p, w in (m.get("loras") or [])]
 
     # 只有模型本身或 VRAM 設定變了才需要重新載入。
@@ -257,6 +258,8 @@ def _fallback_fields(text_pairs, model_path):
         return None, i18n.tr("eng.w.tokLoad", model="FLUX.2 klein", enc="Qwen")
     if arch in P.FLUX1_ARCHS:
         return None, i18n.tr("eng.w.tokLoad", model="FLUX.1", enc="T5")
+    if arch == "moss":
+        return None, i18n.tr("eng.w.tokLoad", model="MOSS-Image", enc="Qwen")
 
     tok = _clip_tokenizer()
     if tok is None:
@@ -311,7 +314,7 @@ def do_tokens(m):
     import conditioning
     import embeddings
     # 載過的 embedding 一個名字佔好幾個 token，算的時候要先換開
-    ti = pipe.__dict__.get("_coco_ti")
+    ti = embeddings.with_aliases(pipe.__dict__.get("_coco_ti"), m.get("embedding_aliases"))
     fields = []
     for name, n, limit in conditioning.count_tokens(
             pipe, embeddings.expand(m.get("prompt", ""), ti), embeddings.expand(m.get("negative", ""), ti)):
@@ -416,6 +419,30 @@ def do_tag(m):
         out({"type": "tag", "qid": qid, "ready": True, "tags": wdtagger.predict(m["model"], m["paths"])})
     except Exception as e:
         out({"type": "tag", "qid": qid, "ready": False, "why": f"{type(e).__name__}: {e}"})
+
+
+def do_rating(m):
+    """圖庫的 NSFW 分級（server/nsfw.py 在沒生圖時送）：同一個 WD14，一批圖 → 每張四個分級的機率"""
+    qid = m.get("qid")
+    try:
+        import wdtagger
+        wdtagger.on_release = lambda: log(i18n.tr("eng.w.relTagger"))
+        res = wdtagger.ratings(m["model"], m["paths"])
+        if m.get("release"):                   # 最後一批：做完馬上卸載，不等閒置（server/nsfw.py 的 run_batch）
+            wdtagger.release()
+            log(i18n.tr("eng.w.relTaggerDone"))
+        out({"type": "rating", "qid": qid, "ready": True, "ratings": res})
+    except Exception as e:
+        out({"type": "rating", "qid": qid, "ready": False, "why": f"{type(e).__name__}: {e}"})
+
+
+def _release_tagger():
+    """打標籤模型（約 1.2 GB）：生圖前讓出來。圖庫的分級在沒生圖時才跑，跑完留著的話會一直佔到閒置卸載"""
+    import sys
+    wd = sys.modules.get("wdtagger")
+    if wd is not None and wd._M:
+        wd.release()
+        log(i18n.tr("eng.w.relTaggerForGen"))
 
 
 def _release_joycaption():
@@ -648,6 +675,8 @@ def do_gen(m):
 
     # 分塊是整批共用的設定，掛在 cfg 上，補進單筆工作讓 _tile_vae 讀得到
     m.setdefault("tile_vae", STATE["cfg"].get("tile_vae") or "auto")
+    # MOSS-Image 使用較快的運算（設定）：一樣補進工作，修臉、高清化這些分段生成也帶得到（core/moss.generate）
+    m.setdefault("moss_fast", bool(STATE["cfg"].get("moss_fast")))
     try:
         import torch
         torch.cuda.reset_peak_memory_stats()
@@ -727,10 +756,20 @@ def _auto_face(P, img, m, seed, mode, clip_skip, save, jid):
     if not found:
         log(i18n.tr("eng.w.autoFaceNone"))
         return img, None
+    # 分區提示詞（core/regions.py）：臉落在哪個方框裡，修那張臉時就加上那個方框的提示詞（不然只照共用的修，髮色這些會跑掉）
+    if m.get("regions"):
+        import regions as RG
+        for f in found:
+            extra = RG.face_prompt(m["regions"], f["box"], size)
+            if extra:
+                f["prompt"] = extra
     base = save(img, m, mode, clip_skip) if af.get("keep") else None
     face = {"faces": found, "face_size": size, "face_model": af["model"],
             "mask_blur": int(af.get("blur", 8)), "face_strength": float(af["strength"])}
-    fm = dict(m, **face, init_image=str(base) if base else img, strength=float(af["strength"]), seed=seed)
+    # 大小照這張圖：Hires fix 放大過的比 m 的寬高大，照 m 的話會先縮回生成的大小（2026-12-01）
+    size = getattr(img, "size", None)
+    fm = dict(m, **face, init_image=str(base) if base else img, strength=float(af["strength"]), seed=seed,
+              **({"width": size[0], "height": size[1]} if size else {}))
     log(i18n.tr("eng.w.autoFaceN", n=len(found)))
     last = [0.0]
 
@@ -796,6 +835,8 @@ def main():
                 do_embed(m)
             elif cmd == "tag":
                 do_tag(m)
+            elif cmd == "rating":
+                do_rating(m)
             elif cmd == "caption":
                 do_caption(m)
             elif cmd == "cnprep":

@@ -22,9 +22,26 @@ SCAN_DIRS = [
     # ROOT / "another-image-folder",
 ]
 
+# 也放進圖庫的 Eagle 檔案庫（唯讀：CoCo 不搬、不刪 Eagle 裡的檔，見 server/library.py）：
+# [{"path": "…\X.library", "folders": [Eagle 資料夾 id…]}]，folders 空的＝整個檔案庫；選了資料夾連子資料夾一起。
+# 在 ⚙ 設定 → 圖庫 裡加
+SCAN_EAGLE = []
+
 GALLERY_PORT = 7789          # 圖庫網頁的連接埠
 THUMB_WIDTH = 420            # 縮圖寬度
 PAGE_SIZE = 60               # 每次捲動載入幾張
+UPDATE_CHECK = True          # 開啟時向 GitHub 查有沒有新版本，有的話右上角提示（server/updates.py）
+
+# AI 助理連線（MCP，server/mcp.py、mcp_server.py；docs/MCP_PLAN.md）：讓 Claude 桌面版這類 AI 程式用聊天生圖、找圖。
+# 預設關（使用者決定 2026-11-26：公開版包含、預設關閉）。縮圖與提示詞給不給 AI 看照分級各自設定，
+# 預設只給一般級的（使用者決定 2026-11-27；關閉的分級只給模型、尺寸這些參數）；未分級＝還沒判斷、判斷不了，或沒開 NSFW 模糊（沒開就不判斷）
+MCP_ENABLED = False
+# 允許 AI 整理圖庫（評分、分級、比較組、搬到圖庫的資料夾；server/mcporg.py）：跟著上面的開關，可以單獨關掉；每次都記下來、可以復原
+MCP_ORGANIZE = True
+MCP_IMG_SFW = True
+MCP_IMG_MILD = False
+MCP_IMG_R18 = False
+MCP_IMG_UNRATED = False
 
 
 # ══════════════════════════════════════════════════════════════
@@ -48,6 +65,8 @@ FLUX2_SHIFT = 9.89
 # FLUX.1 dev 的 shift（1024² 時）：官方依解析度算，1024² 是 3.16（μ 1.15），預設值＝照官方自動算；schnell 官方不平移（1）
 FLUX1_SHIFT = 3.16
 FLUX1S_SHIFT = 1.0
+# MOSS-Image 的 shift：官方固定 5（不看解析度）
+MOSS_SHIFT = 5.0
 
 # 生成時自動加上模型的品質標籤與預設負面（在資源庫的模型詳細裡設定）
 QUALITY_PRESET = True
@@ -58,6 +77,14 @@ AUTO_FACE = False
 AUTO_FACE_KEEP = False
 AUTO_FACE_STRENGTH = 0.4
 
+# Hires fix（生成台的一格，只有 SDXL；core/pipeline._hires_fix，使用者要求 2026-12-01）：生成後放大（1 倍不放大），
+# 再用第一輪同一份雜訊整張重繪一次（照 Forge）。STEPS 0＝跟生成的步數一樣；UPSCALER 是放大模型的名字（空的＝Lanczos）
+HIRES = False
+HIRES_SCALE = 1.5
+HIRES_STRENGTH = 0.4
+HIRES_STEPS = 0
+HIRES_UPSCALER = ""
+
 # 模型自帶的 SDXL VAE 解碼時升 32 位元。False（預設）＝支援 bf16 的顯卡用 bf16：
 # 精修 1024² 顯示卡記憶體峰值 15.4 → 10.2 GiB，出圖平均差 0.31/255
 VAE_FP32 = False
@@ -67,6 +94,11 @@ VAE_FP32 = False
 #  SDXL 832×1216 8.90 → 6.47 GiB、4.6 → 5.2 秒。Z-Image 32 GB、1024²：bf16 邊算邊搬（權重鎖定）1.42 秒／步、
 #  fp8 整個放得進顯示卡 1.4 秒／步；系統記憶體不夠、權重鎖定不了時 bf16 邊算邊搬是 2.2 秒／步）
 FP8_WEIGHTS = False
+
+# MOSS-Image 使用較快的運算（⚙ 設定 → 生成）：正規化改用 comfy_kitchen 的合併運算。True（預設）＝一張約快三成
+# （RTX 5080、int8 版、50 步：1024×1024 一張 30.8 → 24.1 秒；跟 False 同 seed 平均差 2～10/255，構圖相同、細節不同）。
+# False＝出圖跟官方的算法逐位元相同。使用者 2026-11-11 兩種都試過，覺得 False 的畫質好一點點，要求做成可以選；預設要開也是使用者決定的
+MOSS_FAST = True
 
 # 用 CPU 產生亂數：同一個 seed 跟 Forge／A1111（RNG: CPU）畫出同樣的構圖。False＝用顯示卡（CoCo 以前的做法）
 RNG_CPU = True
@@ -98,6 +130,11 @@ EAGLE_TAG_SETS = []
 EAGLE_PROMPT_TAGS = False
 # 生成台的 ControlNet 參考圖（server/controlnet.py）：最多 3 張，每張的來源、模型、種類、強度…
 CONTROLNETS = []
+# 生成台的分區提示詞（server/regions.py）：方框（圖的比例 0～1）與各自的提示詞；REGIONS_ON 是開關（關掉方框還留著）
+REGIONS = []
+REGIONS_ON = True
+# 分區的構圖方式（core/regions.py）："together" 一起畫（預設）、"blend" 混合、"apart" 分開
+REGIONS_COMPOSE = "together"
 # 提示詞存成標籤時略過的標籤（逗號隔開；品質標籤這類每張都有的）
 EAGLE_SKIP_TAGS = ""
 
@@ -222,12 +259,17 @@ def _set_caches():
     很容易在 C 槽默默堆積數十 GB 而且不知道是誰下載的。
     CUDA 的預設在 AppData\\Roaming\\NVIDIA\\ComputeCache（2026-10-23 從頭裝的副本生成第一張 SDXL 時多了 6 個檔、0.9 MB）。
     生成、訓練的子行程繼承主行程的環境變數，所以在這裡設就好（要在第一次用顯示卡之前）。
+
+    PyTorch 即時編譯的 CUDA 運算（torch.cuda.jiterator，MOSS-Image 的合併運算在用）另有一個快取，預設在暫存資料夾的
+    torch\\kernels。在 Windows 上它存不成：檔案還開著就改名，改名失敗、也刪不掉，每個行程留下一批 *_tmp_<pid> 的檔、
+    下次也不會拿來用（2026-11-11 實測，PyTorch 2.14）。所以關掉，每個行程第一次用時重編（五個運算連驗證約 0.2 秒）。
     """
     import os
     HF_CACHE.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("HF_HOME", str(HF_CACHE))
     os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(HF_CACHE / "hub"))
     os.environ.setdefault("CUDA_CACHE_PATH", str(CUDA_CACHE))
+    os.environ.setdefault("USE_PYTORCH_KERNEL_CACHE", "0")
 
 
 _set_caches()

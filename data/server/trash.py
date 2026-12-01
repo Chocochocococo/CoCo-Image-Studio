@@ -19,7 +19,8 @@ MANIFEST = "trash.json"
 EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 # 還原時補回索引的欄位（紀錄檔是本機檔案，還是只收認得的欄位名稱，不直接拼進 SQL）
 COLS = ("path", "filename", "folder", "mtime", "filesize", "width", "height", "prompt", "negative", "steps", "cfg",
-        "seed", "sampler", "scheduler", "model", "clip_skip", "loras", "extra", "raw", "rating", "indexed")
+        "seed", "sampler", "scheduler", "model", "clip_skip", "loras", "extra", "raw", "rating", "indexed",
+        "nsfw", "nsfw_mt", "nsfw_set")          # NSFW 分級（手動設的也帶回來）
 _LOCK = threading.Lock()
 
 

@@ -5,15 +5,16 @@
 // 底下的子資料夾依名稱自動分到模型、LoRA、VAE…（server/resources.py 的 FOLDER_KINDS），
 // 認錯的在表格裡改（MODELS_ROOT_MAP）；各類自己的資料夾清單照樣有效，當成額外的資料夾。
 
-import {get, post} from "./api.js";
+import {get, getBlob, post} from "./api.js";
 import {$, h} from "./dom.js";
-import {t, translate} from "./i18n.js";
+import {lang, t, translate} from "./i18n.js";
 import {closePop} from "./pop.js";
 import {send} from "./sync.js";
 import {info} from "./hint.js";
 import {downloadsBox} from "./modeldl.js";
 import {installBox, shortcutBox} from "./install.js";
 import {aboutBody} from "./about.js";
+import {nsfwStatus, onNsfw, refreshNsfw} from "./nsfw.js";
 
 // 設定鍵 → 顯示文字
 const DIRS = [["SCAN_DIRS", "set.scan", "set.scanHint"], ["MODEL_DIRS", "set.models"], ["LORA_DIRS", "set.loras"],
@@ -26,17 +27,29 @@ const NUMS = [["THUMB_WIDTH", "set.thumbW", 120, 1024], ["PAGE_SIZE", "set.pageS
 const BOOLS = [["HARD_DELETE", "set.hardDelete", "set.hardDeleteHint"]];
 // 看大圖：只送提示詞時保留生成台的 LoRA、複製提示詞時連 LoRA 一起複製（使用者要求 2026-10-12）
 const VIEW_BOOLS = [["SEND_KEEP_LORAS", "set.keepLoras", "set.keepLorasHint"], ["COPY_WITH_LORAS", "set.copyLoras", "set.copyLorasHint"]];
+// NSFW 圖片模糊顯示（使用者要求 2026-11-25）：不模糊／只模糊限制級／輕度以上都模糊（server/nsfw.py、nsfw.js）
+const NSFW_MODES = ["off", "restricted", "sensitive"];
 // 生成後自動修臉（開關在生成鈕旁邊）：要不要留沒修過的、修改幅度（跟精修的修臉三段一樣）
 const FACE_BOOLS = [["AUTO_FACE_KEEP", "set.faceKeep", "set.faceKeepHint"]];
 const FACE_LEVELS = [["light", 0.3], ["mid", 0.4], ["strong", 0.55]];
 // 畫質：模型自帶的 SDXL VAE 用 32 位元（預設關；換了下次生成會重新載入模型）
 const QUALITY_BOOLS = [["RNG_CPU", "set.rngCpu", "set.rngCpuHint"], ["VAE_FP32", "set.vaeFp32", "set.vaeFp32Hint"],
-                       ["FP8_WEIGHTS", "set.fp8Weights", "set.fp8WeightsHint"], ["EMPHASIS_NORM", "set.emphasisNorm", "set.emphasisNormHint"]];
+                       ["FP8_WEIGHTS", "set.fp8Weights", "set.fp8WeightsHint"], ["MOSS_FAST", "set.mossFast", "set.mossFastHint"],
+                       ["EMPHASIS_NORM", "set.emphasisNorm", "set.emphasisNormHint"]];
 // NGMS（0＝關）：小數，範圍跟 core/settings.RANGES 一樣（tests/test_limits.py 對得上）
 const NGMS_RANGE = {min: 0, max: 15};
 
 // 存回 Eagle：預設標籤、標籤組合（存的時候點一下套用）、正面提示詞存成標籤（存的小視窗裡預設勾不勾）
 const EAGLE_BOOLS = [["EAGLE_PROMPT_TAGS", "set.egPrompt", "set.egPromptHint"]];
+// 「其他」：開啟時向 GitHub 查有沒有新版本（server/updates.py，預設開）
+const OTHER_BOOLS = [["UPDATE_CHECK", "set.updateCheck", "set.updateCheckHint"]];
+// AI 助理連線（MCP，server/mcp.py、mcp_server.py；使用者要求 2026-11-26，預設關）：開關，與每個分級的縮圖給不給 AI 看
+// （使用者決定 2026-11-27：預設只給一般級，其他各自打開）
+// 允許 AI 整理圖庫（server/mcporg.py，預設開；每次都記在圖庫「⋯」的「AI 整理紀錄」，web/js/ailog.js）
+const MCP_BOOLS = [["MCP_ENABLED", "set.mcpOn", "set.mcpOnHint"], ["MCP_ORGANIZE", "set.mcpOrganize", "set.mcpOrganizeHint"]];
+const MCP_IMG_BOOLS = [["MCP_IMG_SFW", "set.mcpImg.sfw", "set.mcpImg.sfwHint"], ["MCP_IMG_MILD", "set.mcpImg.mild", "set.mcpImg.mildHint"],
+                       ["MCP_IMG_R18", "set.mcpImg.r18", "set.mcpImg.r18Hint"],
+                       ["MCP_IMG_UNRATED", "set.mcpImg.unrated", "set.mcpImg.unratedHint"]];
 const EAGLE_KEYS = ["EAGLE_TAGS", "EAGLE_TAG_SETS", "EAGLE_SKIP_TAGS"];
 
 // 存檔名稱（core/naming.py）：生成的圖、06 輸出的編輯、拼接各一個格式 [設定鍵, 種類, 名稱, 預設]
@@ -54,12 +67,13 @@ const S = {el: null, orig: null, cur: null, uiOrig: {}, uiCur: {}, back: null, o
            tab: "library"};
 
 // 分頁與各自管的設定鍵（改了沒存的分頁標一個點；介面偏好的鍵前面加 ui:）
-const TABS = [["library", "set.tab.library", ["OUTPUT_DIR", "SCAN_DIRS", ...VIEW_BOOLS.map(b => b[0]), "HARD_DELETE"]],
+const TABS = [["library", "set.tab.library", ["OUTPUT_DIR", "SCAN_DIRS", "SCAN_EAGLE", ...VIEW_BOOLS.map(b => b[0]), "NSFW_BLUR", "HARD_DELETE"]],
               ["gen", "set.tab.gen", [...NAME_KEYS, ...FACE_BOOLS.map(b => b[0]), "AUTO_FACE_STRENGTH", ...QUALITY_BOOLS.map(b => b[0]), "NGMS", ...[...UI_BOOLS, ...UI_SELECTS].map(b => `ui:${b[0]}`)]],
               ["res", "set.tab.res", [...ROOT_KEYS, ...DIRS.slice(1).map(d => d[0]), "TAGGER_DIR", "JOYCAPTION_DIR"]],
               ["refs", "set.tab.refs", ["REF_SOURCES"]],
               ["eagle", "set.tab.eagle", [...EAGLE_KEYS, ...EAGLE_BOOLS.map(b => b[0])]],
-              ["other", "set.tab.other", NUMS.map(n => n[0])],
+              ["ai", "set.tab.ai", [...MCP_BOOLS, ...MCP_IMG_BOOLS].map(b => b[0])],
+              ["other", "set.tab.other", [...NUMS.map(n => n[0]), ...OTHER_BOOLS.map(b => b[0])]],
               ["about", "set.tab.about", []]];        // 介紹、官網、贊助（about.js），沒有設定
 
 export async function openSetup(onSaved) {
@@ -88,9 +102,9 @@ export function closeSetup() {
 }
 
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-const ALL_BOOLS = [...BOOLS, ...VIEW_BOOLS, ...FACE_BOOLS, ...QUALITY_BOOLS, ...EAGLE_BOOLS];
+const ALL_BOOLS = [...BOOLS, ...VIEW_BOOLS, ...FACE_BOOLS, ...QUALITY_BOOLS, ...EAGLE_BOOLS, ...OTHER_BOOLS, ...MCP_BOOLS, ...MCP_IMG_BOOLS];
 const changedKeys = () => ["OUTPUT_DIR", "TAGGER_DIR", "JOYCAPTION_DIR", ...DIRS.map(d => d[0]), ...ROOT_KEYS, ...NUMS.map(n => n[0]), ...ALL_BOOLS.map(b => b[0]), "AUTO_FACE_STRENGTH", "NGMS",
-                           "REF_SOURCES", ...NAME_KEYS, ...EAGLE_KEYS]
+                           "REF_SOURCES", "SCAN_EAGLE", "NSFW_BLUR", ...NAME_KEYS, ...EAGLE_KEYS]
   .filter(k => !same(S.orig[k] ?? null, S.cur[k] ?? null) && !(ALL_BOOLS.some(b => b[0] === k) && !S.orig[k] === !S.cur[k]));
 const changedUi = () => [...UI_BOOLS.map(b => b[0]).filter(k => !!S.uiOrig[k] !== !!S.uiCur[k]),
                          ...UI_SELECTS.map(b => b[0]).filter(k => S.uiOrig[k] !== S.uiCur[k])];
@@ -241,6 +255,41 @@ function ngmsCell() {
                      }}}));
 }
 
+// NSFW 圖片：模糊到哪一級，下面一行是背景判斷到哪（存好的設定才算；nsfw.js 每隔幾秒更新）
+function nsfwCell() {
+  const cur = () => (NSFW_MODES.includes(S.cur.NSFW_BLUR) ? S.cur.NSFW_BLUR : "off");
+  S.nsfwLine = h("span.hint.nsfwline", {role: "status", text: nsfwLine(nsfwStatus())});
+  if (!S.nsfwSub) S.nsfwSub = onNsfw(st => { if (S.nsfwLine?.isConnected) S.nsfwLine.textContent = nsfwLine(st); });
+  // 三個選項的字長，放在右邊會擠成直的一長條（使用者回報 2026-11-25）：說明在上、選項排在下面一列
+  return h("div.cell.swcell.swstack", {},
+    h("span.swtext", {}, h("b", {id: "seg-nsfw", "data-i18n": "set.nsfwBlur"}), h("span.hint", {"data-i18n": "set.nsfwBlurHint"}), S.nsfwLine),
+    h("div.seg", {role: "group", "aria-labelledby": "seg-nsfw"}, NSFW_MODES.map(m => h("button", {
+      type: "button", "aria-pressed": String(cur() === m), "data-i18n": `set.nsfw.${m}`,
+      on: {click: e => {
+        // 本來沒設過、又選回「不模糊」：當成沒改（不然存檔鈕會亮著）
+        S.cur.NSFW_BLUR = m === "off" && !S.orig.NSFW_BLUR ? S.orig.NSFW_BLUR : m;
+        e.currentTarget.parentElement.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget)));
+        markDirty();
+      }}}))));
+}
+
+function nsfwLine(st) {
+  if (!st || st.mode === "off") return "";
+  if (st.wait === "lite") return t("set.nsfwLite");
+  if (st.wait === "model") return t("set.nsfwNoModel");
+  if (st.error) return t("set.nsfwErr", {e: st.error});
+  if (!st.left) return t("set.nsfwDone", {n: st.total});
+  const line = t("set.nsfwProgress", {done: st.total - st.left, total: st.total});
+  if (st.wait === "gen") return `${line} · ${t("set.nsfwWaitGen")}`;
+  if (st.wait === "train") return `${line} · ${t("set.nsfwWaitTrain")}`;
+  // 沒在判斷、在等下一次（開 CoCo 時與之後每小時，使用者要求 2026-11-25）：說幾點會自動判斷
+  if (!st.running && st.next) {
+    const time = new Date(st.next * 1000).toLocaleTimeString(lang(), {hour: "2-digit", minute: "2-digit"});
+    return t("set.nsfwPending", {n: st.left.toLocaleString(lang()), time});
+  }
+  return line;
+}
+
 function switchCard([key, lab, hint], store = S.cur) {
   return h("div.cell.swcell", {},
     h("span.swtext", {}, h("b", {id: `sw-${key}`, "data-i18n": lab}), h("span.hint", {"data-i18n": hint})),
@@ -281,6 +330,36 @@ function refsBox() {
         if (d.error) { box.querySelector(".srefmsg").textContent = d.error; return; }
         EAGLE[d.path] = d;
         add({kind: "eagle", path: d.path, folders: []});
+      }}})),
+    h("p.hint.warn.srefmsg", {})].filter(Boolean);
+  box.append(...rows());
+  return box;
+}
+
+// ── 圖庫的 Eagle 檔案庫（server/library.py；使用者要求 2026-11-13）：選檔案庫、勾要放進圖庫的 Eagle 資料夾
+// （沒勾＝整個檔案庫，子資料夾一起算）。勾資料夾跟參考圖來源同一套（eagleFolders）；Eagle 的圖在圖庫裡唯讀 ──
+function eagleLibsBox() {
+  const box = h("div.srefs");
+  const list = () => (S.cur.SCAN_EAGLE = Array.isArray(S.cur.SCAN_EAGLE) ? S.cur.SCAN_EAGLE : []);
+  const redraw = () => { box.replaceChildren(...rows()); translate(box); markDirty(); };
+  const rows = () => [
+    ...list().map((src, i) => h("div.srefrow", {},
+      h("div.drow", {},
+        h("span.tag", {"data-i18n": "set.refs.eagle"}),
+        h("span.mono.srefpath", {text: src.path, title: src.path}),
+        h("button.mini", {type: "button", "data-i18n-aria": "set.remove", "data-i18n-title": "set.remove",
+                          on: {click: () => { list().splice(i, 1); redraw(); }}}, "✕")),
+      eagleFolders(src))),
+    list().length ? null : h("p.dim.small", {"data-i18n": "set.scanEagleNone"}),
+    h("div.drow", {},
+      h("button.pill", {type: "button", "data-i18n": "set.refs.addEagle", on: {click: async () => {
+        const got = await pickFolder("");
+        if (!got) return;
+        const d = await get(`/api/explore/eagle?path=${encodeURIComponent(got)}`).catch(e => ({error: e.message}));
+        if (d.error) { box.querySelector(".srefmsg").textContent = d.error; return; }
+        EAGLE[d.path] = d;
+        if (!list().some(s => s.path.toLowerCase() === d.path.toLowerCase())) list().push({path: d.path, folders: []});
+        redraw();
       }}})),
     h("p.hint.warn.srefmsg", {})].filter(Boolean);
   box.append(...rows());
@@ -444,6 +523,93 @@ function tagSetsBox() {
   return box;
 }
 
+// Claude 桌面版的安裝檔（.mcpb，server/mcp.bundle；使用者 2026-11-27：手動貼設定檔太難）。
+// 安裝畫面的說明照介面語言（getBlob 帶語言標頭），再存成檔案（跟比較頁的「匯出」一樣）
+function bundleRow() {
+  const msg = h("span.dim.small", {role: "status"});
+  const btn = h("button.mini", {type: "button", "data-i18n": "set.mcpBundle", on: {click: async () => {
+    btn.disabled = true;
+    msg.textContent = "";
+    try {
+      const a = h("a", {href: URL.createObjectURL(await getBlob("/api/mcp/bundle")), download: "CoCo-Image-Studio.mcpb"});
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+      msg.textContent = t("set.mcpBundled");
+    } catch {
+      msg.textContent = t("set.mcpBundleFail");
+    } finally {
+      btn.disabled = false;
+    }
+  }}});
+  return h("div.ssub", {}, h("h4", {"data-i18n": "set.mcpDesktop"}), h("p.hint", {"data-i18n": "set.mcpBundleHow"}),
+           h("div.drow", {}, btn, msg));
+}
+
+// ── AI 助理：接上 AI 程式用的設定（路徑照這台的 CoCo 資料夾，/api/mcp/setup；不含通行碼）──
+function mcpBox() {
+  const box = h("div.smcp");
+  get("/api/mcp/setup").then(d => {
+    const row = (lab, how, text) => {
+      // 長的路徑會折行：多留兩行，指令那格才不會只看得到半行
+      const area = h("textarea.egskip.mono.mcpsnip", {readonly: true, rows: String(Math.min(12, text.split("\n").length + 2)), spellcheck: "false",
+                                                     value: text, "data-i18n-aria": lab});
+      const btn = h("button.mini", {type: "button", "data-i18n": "set.mcpCopy", on: {click: () => {
+        const copied = navigator.clipboard?.writeText(text) || Promise.reject(new Error("no clipboard"));
+        copied.then(() => { btn.textContent = t("set.mcpCopied"); }, () => {
+          // 剪貼簿 API 不能用（權限、不是安全來源）：選取文字、改用舊的複製指令；還是不行就請使用者自己複製
+          area.focus();
+          area.select();
+          let done = false;
+          try { done = document.execCommand("copy"); } catch { done = false; }
+          btn.textContent = t(done ? "set.mcpCopied" : "set.mcpCopyFail");
+        });
+      }}});
+      return h("div.ssub", {}, h("h4", {"data-i18n": lab}), h("p.hint", {"data-i18n": how}), area, h("div.drow", {}, btn));
+    };
+    box.replaceChildren(...[d.enabled ? null : h("p.hint", {"data-i18n": "set.mcpOffNote"}), bundleRow(),
+                            row("set.mcpManual", "set.mcpDesktopHow", d.desktop), row("set.mcpCode", "set.mcpCodeHow", d.code)].filter(Boolean));
+    translate(box);
+  }).catch(() => { /* 讀不到就不顯示 */ });
+  return box;
+}
+
+// Civitai 的 API 金鑰（server/civitai.py；使用者 2026-11-28：到 Civitai 查詢用自己的金鑰）。按了就存（不等設定頁的「儲存」），
+// 存好清掉欄位；伺服器只回有沒有設定，金鑰不會再送回網頁
+function civitaiBox() {
+  const box = h("div.scivitai");
+  const draw = (set, said = "") => {
+    const msg = h("span.hint", {role: "status", text: said ? t(said) : ""});
+    const input = h("input.find", {type: "password", autocomplete: "off", spellcheck: "false", "data-i18n-placeholder": "set.civitaiPh",
+                                   "data-i18n-aria": "set.civitai"});
+    const save = async () => {
+      const key = input.value.trim();
+      if (!key) return;
+      const d = await post("/api/civitai/key", {key}).catch(e => ({error: e.message}));
+      if (d.error) { msg.textContent = d.error; return; }
+      draw(!!d.set, "set.civitaiSaved");
+    };
+    input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); save(); } });
+    let armed = false;
+    const del = set ? h("button.mini.danger", {type: "button", "data-i18n": "set.civitaiRemove", on: {click: async e => {
+      if (!armed) { armed = true; e.currentTarget.textContent = t("set.civitaiRemoveSure"); return; }
+      const d = await post("/api/civitai/key", {key: ""}).catch(err => ({error: err.message}));
+      if (d.error) { msg.textContent = d.error; return; }
+      draw(false, "set.civitaiRemoved");
+    }}}) : null;
+    box.replaceChildren(
+      h("div.drow", {}, h("b", {"data-i18n": set ? "set.civitaiSet" : "set.civitaiNotSet"}), del,
+        h("a.mini", {href: "https://civitai.com/user/account", target: "_blank", rel: "noopener noreferrer", "data-i18n": "set.civitaiOpen"})),
+      h("div.drow", {}, input, h("button.mini", {type: "button", "data-i18n": "set.civitaiSave", on: {click: save}})),
+      msg);
+    translate(box);
+  };
+  draw(false);
+  get("/api/civitai/key").then(d => draw(!!d.set)).catch(() => {});
+  return box;
+}
+
 function tabBody(tab) {
   if (tab === "gen") return [
     h("section.ssec", {}, ...head("h3", "set.saveName", "set.saveNameHint"), nameBox()),
@@ -478,11 +644,18 @@ function tabBody(tab) {
     h("section.ssec", {}, ...head("h3", "set.home", "set.homeHint"), homeBox()),
     h("section.ssec", {}, ...head("h3", "set.root", "set.rootHint"), rootBox()),
     h("section.ssec", {}, ...head("h3", "set.dl", "set.dlHint"), downloadsBox()),
+    h("section.ssec", {}, ...head("h3", "set.civitai", "set.civitaiHint"), civitaiBox()),
     h("section.ssec", {}, ...head("h3", "set.tagger", "set.taggerHint"), taggerBox()),
     h("section.ssec", {}, ...head("h3", "set.jc", "set.jcHint"), taggerBox("JOYCAPTION_DIR", "set.jc", "set.jcPh")),
     h("section.ssec", {}, ...head("h3", "set.extraDirs", "set.resHint"),
       DIRS.slice(1).map(([key, lab]) => h("div.ssub", {}, h("h4", {"data-i18n": lab}), dirList(key))))];
   if (tab === "about") return aboutBody();
+  if (tab === "ai") return [
+    h("section.ssec", {}, h("h3", {"data-i18n": "set.mcp"}), MCP_BOOLS.map(b => switchCard(b))),
+    // 沒開模糊就不判斷分級（server/nsfw.py）：圖都算未分級，照預設一張縮圖都不會給，要說一聲
+    h("section.ssec", {}, ...head("h3", "set.mcpImg", "set.mcpImgHint"), MCP_IMG_BOOLS.map(b => switchCard(b)),
+      NSFW_MODES.includes(S.orig.NSFW_BLUR) && S.orig.NSFW_BLUR !== "off" ? null : h("p.hint", {"data-i18n": "set.mcpNoRating"})),
+    h("section.ssec", {}, ...head("h3", "set.mcpConnect", "set.mcpConnectHint"), mcpBox())];
   if (tab === "other") return [
     h("section.ssec", {},
       ...head("h3", "set.display", "set.restartHint"),
@@ -495,12 +668,15 @@ function tabBody(tab) {
                         e.target.value = S.cur[key];
                         markDirty();
                       }}}))))),
+    h("section.ssec", {}, h("h3", {"data-i18n": "set.update"}), OTHER_BOOLS.map(b => switchCard(b))),
     h("section.ssec", {}, h("h3", {"data-i18n": "set.install"}), installBox()),
     h("section.ssec", {}, ...head("h3", "set.shortcut", "set.shortcutHint"), shortcutBox())];
   return [
     h("section.ssec", {}, ...head("h3", "set.output", "set.outputHint"), outputBox()),
     h("section.ssec", {}, ...head("h3", "set.scan", "set.scanHint"), dirList("SCAN_DIRS")),
+    h("section.ssec", {}, ...head("h3", "set.scanEagle", "set.scanEagleHint"), eagleLibsBox()),
     h("section.ssec", {}, h("h3", {"data-i18n": "set.viewer"}), VIEW_BOOLS.map(b => switchCard(b))),
+    h("section.ssec", {}, h("h3", {"data-i18n": "set.nsfw"}), nsfwCell()),
     // switchCard 不能直接交給 map：map 的索引 0 會變成 store，開關永遠顯示關、點了也存不進去
     h("section.ssec", {}, h("h3", {"data-i18n": "set.delete"}), BOOLS.map(b => switchCard(b)))];
 }
@@ -547,7 +723,7 @@ async function save() {
   if (!keys.length && !uiKeys.length) return;
   const btn = $("setupSave"), msg = $("setupMsg");
   btn.disabled = true;
-  msg.textContent = keys.includes("SCAN_DIRS") ? t("set.scanning") : t("set.saving");
+  msg.textContent = keys.includes("SCAN_DIRS") || keys.includes("SCAN_EAGLE") ? t("set.scanning") : t("set.saving");
   msg.dataset.kind = "";
   const data = {};
   for (const k of keys) data[k] = S.cur[k];
@@ -559,6 +735,7 @@ async function save() {
       send("reload");                      // 別的視窗（例如另一個螢幕的資源庫）重讀
       S.orig = JSON.parse(JSON.stringify(d.settings || S.cur));
       S.cur = JSON.parse(JSON.stringify(S.orig));
+      if (keys.includes("NSFW_BLUR")) refreshNsfw(true);      // 模糊馬上照新的設定（不等下一次輪詢）
     }
     let uiPatch = null;
     if (uiKeys.length) {

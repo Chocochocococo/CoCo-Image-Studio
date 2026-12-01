@@ -13,19 +13,22 @@ CoCo 不附帶任何生成用的模型。使用者自己放進來的模型（Ani
 | 檔案 | 內容 | 來源 | 授權 |
 |---|---|---|---|
 | `core/vendor/qwenimage21/`（三個 `.py`） | Qwen Image 2.1 的模型、VAE、管線 | [huggingface/diffusers](https://github.com/huggingface/diffusers) commit `8b33bfc`；Copyright 2026 Qwen-Image Team, The HuggingFace Team | Apache-2.0 |
+| `core/vendor/mossimage/`（pipeline_moss_image.py） | MOSS-Image 的模型、排程器、管線（官方模型庫附的，原封不動） | [OpenMOSS-Team/MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) revision `f972bd4`；OpenMOSS／MOSI.AI | Apache-2.0 |
 | `core/vendor/prodigyopt/`（prodigy.py） | 訓練 LoRA 的 Prodigy 優化器（prodigyopt 1.1.2，原封不動） | [konstmish/prodigy](https://github.com/konstmish/prodigy)；Copyright (c) 2023 Konstantin Mishchenko | MIT（全文：`core/vendor/prodigyopt/LICENSE`） |
 | `assets/anima/tokenizer/` | Qwen3 的 tokenizer（Anima 的文字編碼器用） | [Qwen](https://huggingface.co/Qwen)（Alibaba Cloud） | Apache-2.0 |
 | `assets/anima/tokenizer_2/` | T5 的 tokenizer（Anima 的文字條件、FLUX.1 的 T5 用） | [google/t5-v1_1-xxl](https://huggingface.co/google/t5-v1_1-xxl) | Apache-2.0 |
 | `assets/flux1/tokenizer/` | CLIP-L 的 tokenizer（FLUX.1 用） | [openai/clip-vit-large-patch14](https://huggingface.co/openai/clip-vit-large-patch14) | MIT |
+| `assets/moss/tokenizer/` | Qwen3.5 的 tokenizer（MOSS-Image 的文字編碼器用） | [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)（Alibaba Cloud）；檔案取自 [OpenMOSS-Team/MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 的 `tokenizer/` | Apache-2.0 |
 | `assets/anima/vae/config.json` | Qwen Image VAE 的設定 | [Qwen/Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) | Apache-2.0 |
 | `assets/anima/scheduler/scheduler_config.json` | Anima 的排程設定（只有 shift 3.0 等幾個數值） | Anima 官方的設定 | — |
 | `web/fonts/LXGWWenKaiTC-Medium.ttf` | 霞鶩文楷 TC | [lxgw/LxgwWenkaiTC](https://github.com/lxgw/LxgwWenkaiTC) | SIL Open Font License 1.1（全文：`web/fonts/LXGWWenKaiTC-OFL.txt`） |
 | `web/fonts/ibm-plex-mono-*.woff2` | IBM Plex Mono | [IBM/plex](https://github.com/IBM/plex) | SIL Open Font License 1.1（全文：`web/fonts/IBMPlexMono-LICENSE.txt`） |
 | `assets/tags/base.db` | 標籤庫：22 萬個標籤的名稱、分類、使用次數與別名 | 標籤名稱、網站分類、使用次數、別名來自 [DraconicDragon/dbr-e621-lists-archive](https://github.com/DraconicDragon/dbr-e621-lists-archive) 的 `danbooru_e621_merged.csv`（整理自 Danbooru 與 e621 公開的標籤資料）。細分類（髮型、服裝、表情…）、NSFW 標記與 294 筆中文翻譯由 CoCo 作者的匯入工具產生，其中約 1,400 個標籤的細分類參考了一份網路上分享、沒有署名的標籤表的分組 | 標籤清單：The Unlicense |
 | `assets/tags/zh_TW.tsv` | 標籤的中文翻譯與細分類（疊在 `base.db` 上） | CoCo 自己做的：用 AI 翻譯與分類，再抽查修正 | 同 CoCo（見 LICENSE） |
+| `assets/tags/starter_cats.json` | 標籤庫「自訂分類」的起始分類（髮型、服裝、表情…）與每類的標籤 | CoCo 自己挑的：都是 `base.db` 裡的標籤名稱 | 同 CoCo（見 LICENSE） |
 
 `core/vendor/qwenimage21/` 改過的地方只有 import（相對匯入改成從安裝好的 diffusers 套件匯入），
-各檔案開頭保留原本的授權聲明，詳見那個資料夾的 README.md。
+各檔案開頭保留原本的授權聲明，詳見那個資料夾的 README.md。`core/vendor/mossimage/` 沒有改動，來源與版本見那個資料夾的 README.md。
 
 ## 二、照別人的實作改寫的程式
 
@@ -81,7 +84,7 @@ CoCo 會列出下面這些模型的用途、大小與授權，使用者按了才
 | ControlNet Union ProMax | 參考圖（SDXL） | [xinsir/controlnet-union-sdxl-1.0](https://huggingface.co/xinsir/controlnet-union-sdxl-1.0) | Apache-2.0 |
 | DWPose（YOLOX＋DWPose） | 參考圖的姿勢前處理 | [yzd-v/DWPose](https://huggingface.co/yzd-v/DWPose) | Apache-2.0 |
 | Depth Anything V2 Small | 參考圖的深度前處理 | [depth-anything/Depth-Anything-V2-Small-hf](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf) | Apache-2.0 |
-| Anima Aesthetic v1.1（anima-aesthetic-v1.1） | 試用模型（設定 → 資源資料夾 → 下載模型） | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) | [CircleStone Labs Non-Commercial License](https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md)：模型本身禁止商用，生成的圖不限；另受 [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) 規範 |
+| Anima Aesthetic v1.1（anima-aesthetic-v1.1） | 試用模型（設定 → 資源資料夾 → 下載模型） | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) | [CircleStone Labs Non-Commercial License](https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md)：模型本身禁止商用；模型頁面寫明生成的圖可以商用；另受 [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) 規範 |
 | Qwen3 0.6B Base（qwen_3_06b_base） | Anima 的文字編碼器 | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) | Apache-2.0 |
 | Qwen Image VAE（qwen_image_vae） | Anima、Krea 2 的 VAE | [Comfy-Org/Qwen-Image_ComfyUI](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI) | Apache-2.0 |
 | FLUX.1 VAE（ae） | Z-Image、FLUX.1 的 VAE | [Comfy-Org/z_image_turbo](https://huggingface.co/Comfy-Org/z_image_turbo) | Apache-2.0 |
@@ -92,7 +95,10 @@ CoCo 會列出下面這些模型的用途、大小與授權，使用者按了才
 | Qwen3-VL 8B int8（qwen3vl_8b_int8_convrot） | Qwen Image 2.1 的文字編碼器 | [Comfy-Org/Qwen3-VL](https://huggingface.co/Comfy-Org/Qwen3-VL) | Apache-2.0 |
 | T5-XXL fp16（t5xxl_fp16） | FLUX.1 的文字編碼器 | [comfyanonymous/flux_text_encoders](https://huggingface.co/comfyanonymous/flux_text_encoders) | Apache-2.0 |
 | CLIP-L（clip_l） | FLUX.1 的第二個文字編碼器（整句的向量） | [comfyanonymous/flux_text_encoders](https://huggingface.co/comfyanonymous/flux_text_encoders) | MIT（OpenAI CLIP） |
-| Qwen Image 2.1 VAE（qwen_image_2.1_vae_bf16） | Qwen Image 2.1 的 VAE | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE)：限非商用 |
+| FLUX.2 VAE small decoder（flux2-vae_small） | MOSS-Image 的 VAE | [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image)（原始：[black-forest-labs/FLUX.2-small-decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder)） | Apache-2.0 |
+| Qwen3.5-9B int8（qwen3.5_9b_int8_convrot） | MOSS-Image 的文字編碼器 | [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image)（原始：[Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)） | Apache-2.0 |
+| MOSS-Image 修圖 LoRA（moss_image_edit_lora_rank_64_bf16） | MOSS-Image 用指示修圖時自動套上 | [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image)（原始：社群的 [chinoll/Moss-Image-Edit](https://huggingface.co/chinoll/Moss-Image-Edit)，同一個檔；不是 OpenMOSS 官方的） | Apache-2.0（Comfy-Org 的庫整體標的授權；原作的模型頁沒有寫權重的授權，配套的程式是 GPLv3，CoCo 沒有用它的程式） |
+| Qwen Image 2.1 VAE（qwen_image_2.1_vae_bf16） | Qwen Image 2.1 的 VAE | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE)：限非商用；生成的圖能不能商用，官方沒有明確說明 |
 
 Anima 由 CircleStone Labs LLC 依 CircleStone Non-Commercial License 授權；Built on NVIDIA Cosmos，Licensed by NVIDIA Corporation under the NVIDIA Open Model License。
 

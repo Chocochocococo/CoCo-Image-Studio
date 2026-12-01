@@ -35,6 +35,14 @@ export function panBy(z, dx, dy, f) {
   return clampPan({k: z.k, x: z.x + dx, y: z.y + dy}, f);
 }
 
+// 這次按下要不要拿來移動畫面（精修、輸出共用）：滾輪鍵、空白鍵＋左鍵，或輸出「檢視」工具的左鍵。
+// 從右下角放大鈕列開始的按下一律不要：移動畫面會 setPointerCapture 到檢視框，Firefox 就把 click 送到檢視框、
+// 按鈕收不到（放大一次之後 − ＋ 都沒反應，2026-10-31 使用者回報、11-01 在 Firefox 重現）
+export function wantsPan(e, {space = false, viewTool = false} = {}) {
+  if (e.target?.closest?.(".rfzctl")) return false;
+  return e.button === 1 || (e.button === 0 && (space || viewTool));
+}
+
 // 放大比例換成「原圖像素」的百分比：100% 是原圖一個像素對一個 CSS 像素
 export function pixelPercent(z, shownWidth, imageWidth) {
   return Math.round(z.k * shownWidth / imageWidth * 100);

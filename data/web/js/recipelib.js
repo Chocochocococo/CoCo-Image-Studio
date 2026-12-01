@@ -68,11 +68,14 @@ async function apply(r) {
   redraw("all");
 }
 
-// 牆上方的「使用中」：套用中的那個 Recipe，點一下看詳細、× 取消套用（跟其他分頁一樣）
+// 頂端的「使用中」：套用中的那個 Recipe，點一下看詳細、× 取消套用（跟其他分頁一樣）；沒有就寫「（無）」
 export function recipeInUse(box) {
   const r = R.list.find(x => x.id === cur());
-  box.hidden = !r;
-  if (!r) { box.replaceChildren(); return; }
+  if (!r) {
+    box.replaceChildren(h("span.k", {"data-i18n": "assets.inUse"}), h("span.dim.anone", {"data-i18n": "assets.inUseNone"}));
+    translate(box);
+    return;
+  }
   box.replaceChildren(
     h("span.k", {"data-i18n": "assets.inUse"}),
     h("div.amini", {role: "button", tabindex: "0", title: nameOf(r), "data-key": r.id, "data-sel": Q.sel === r.id ? "1" : null,

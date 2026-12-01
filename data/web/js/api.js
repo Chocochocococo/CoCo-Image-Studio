@@ -27,9 +27,9 @@ export async function get(path) {
   return r.json();
 }
 
-// 圖片之類的二進位內容（精修的魔術棒要讀底圖的像素）
+// 圖片之類的二進位內容（精修的魔術棒要讀底圖的像素；設定頁的 Claude 桌面版安裝檔，裡面的說明照介面語言）
 export async function getBlob(path) {
-  const r = await fetch(path);
+  const r = await fetch(path, {headers: langHeader()});
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.blob();
 }

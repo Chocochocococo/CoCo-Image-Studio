@@ -9,7 +9,7 @@ sdxl_train.py —— 訓練 SDXL 的 LoRA（訓練空間的 02 訓練）。另�
   兩個文字編碼器的所有 Linear（含 TE2 的 text_projection）。down 用 kaiming uniform（a=√5）、up 全 0，輸出 × alpha／rank。
 - **存檔**：kohya 式的名稱（lora_unet_…、lora_te1_text_model_…、lora_te2_…，各有 alpha、lora_down、lora_up，float32），
   Forge、ComfyUI、CoCo 都讀得到。新版 transformers 的 CLIPTextModel 少了外面那層 text_model，存的時候補回去。
-- **資料**：資料集資料夾裡的圖與同名 .txt，每個 epoch 每張重複 repeats 次、打亂順序。長寬比分桶：1:1、1:1.25…1:4 與反過來，
+- **資料**：資料集資料夾裡的圖與同名 .txt，每個 epoch 每張重複它那個資料集的 repeats 次、打亂順序（可以選好幾個資料集，`load_items`）。長寬比分桶：1:1、1:1.25…1:4 與反過來，
   面積對到 解析度²、邊長取 64 的倍數，選比例最接近的；縮放（bilinear＋antialias）蓋滿那一格再裁切（crop jitter：位置隨機）。
   latent 先算好（VAE float32、取平均值），一張一次。
 - **每一步**：文字截到 77 個 token、兩個 CLIP 取倒數第二層（不加最後的 LayerNorm）、pooled 取 TE2 的投影；
@@ -67,6 +67,28 @@ def read_caption(img):
         return Path(img).with_suffix(".txt").read_text(encoding="utf-8-sig").strip()
     except (OSError, UnicodeDecodeError):
         return ""
+
+
+def load_items(c):
+    """訓練用的圖：datasets＝[{dir, repeats}]，每張重複它那個資料集的次數（使用者要求一次練好幾個資料集）。
+    同一張圖在好幾個選到的資料集裡（資料集跟它的子資料夾都選了）只讀一次、次數加起來，跟分開讀的步數一樣、latent 不用算兩次。
+    以前的設定（接續以前暫停的訓練）是 dataset＋repeats；只有一個資料集時圖的順序跟以前一樣，接續時批次對得上"""
+    sets = c.get("datasets") or [{"dir": c["dataset"], "repeats": c["repeats"]}]
+    items, seen = [], {}
+    for s in sets:
+        for p in list_images(s["dir"]):
+            k = os.path.normcase(os.path.abspath(p))
+            if k in seen:
+                seen[k]["repeats"] += int(s["repeats"])
+                continue
+            seen[k] = {"path": str(p), "caption": read_caption(p), "repeats": int(s["repeats"])}
+            items.append(seen[k])
+    return items
+
+
+def epoch_order(items):
+    """一個 epoch 的順序（還沒打亂）：每張照自己的重複次數排"""
+    return [i for i in range(len(items)) for _ in range(items[i]["repeats"])]
 
 
 def buckets(resolution):
@@ -214,8 +236,9 @@ def cosine(step, total):
     return 0.5 * (1.0 + math.cos(math.pi * min(step, total) / max(1, total)))
 
 
-def plan_steps(n_images, repeats, epochs, batch):
-    per_epoch = math.ceil(n_images * repeats / batch)
+def plan_steps(seen, epochs, batch):
+    """seen：一個 epoch 看幾張（含重複）"""
+    per_epoch = math.ceil(seen / batch)
     return per_epoch, per_epoch * epochs
 
 
@@ -285,6 +308,21 @@ def sample_tag(epoch):
     return "base" if not epoch else f"e{int(epoch):02d}"
 
 
+def no_inference(models):
+    """試畫在 inference_mode 裡畫：生成引擎在那裡面搬動模型（超過 1024² 的圖分段解碼，UNet 先搬到 CPU 再搬回來）時，
+    權重會變成 inference tensor，接著訓練算梯度就失敗（2026-11-03 實測：試畫 1024×1536，第一步就「Inference tensors cannot be
+    saved for backward」）。畫完把變成 inference tensor 的權重與 buffer 複製回一般的張量：Parameter 本身不換（換 .data），優化器照舊；
+    buffer 搬動時是整個換掉的，改 .data 沒用，要換掉模組裡的那一個"""
+    for m in models:
+        for p in m.parameters():
+            if p.is_inference():
+                p.data = p.data.clone()
+        for mod in m.modules():
+            for k, b in mod._buffers.items():
+                if b is not None and b.is_inference():
+                    mod._buffers[k] = b.clone()
+
+
 def make_sampler(pipe, c, models, device, prepare=None, before=None, after=None):
     """試畫：用生成引擎的 generate／save_image 畫 c["samples"] 的每一則（server/train.py 照平常生圖的設定組好），
     LoRA 已經掛在模型上，不用重新載入。沒有要試畫回傳 None。
@@ -346,6 +384,7 @@ def make_sampler(pipe, c, models, device, prepare=None, before=None, after=None)
                 after()
             for m, w in was:
                 m.train(w)
+            no_inference(models)
             torch.cuda.empty_cache()
         took = time.time() - t0
         log(i18n.tr("eng.t.sampled", n=len(jobs) * len(mults or [1]), s=f"{took:.0f}"))
@@ -367,15 +406,15 @@ def train(cfg):
     rng = random.Random(int(c["seed"]))
     torch.manual_seed(int(c["seed"]))
 
-    imgs = list_images(c["dataset"])
-    if not imgs:
+    items = load_items(c)
+    if not items:
         raise ValueError(i18n.tr("eng.t.noImages"))
-    items = [{"path": str(p), "caption": read_caption(p)} for p in imgs]
     no_cap = sum(1 for it in items if not it["caption"])
     if no_cap:
         log(i18n.tr("eng.t.noCaption", n=no_cap), "warn")
-    per_epoch, total = plan_steps(len(items), int(c["repeats"]), int(c["epochs"]), int(c["batch"]))
-    log(i18n.tr("eng.t.plan", n=len(items), repeats=c['repeats'], epochs=c['epochs'], batch=c['batch'], total=total))
+    seen = len(epoch_order(items))
+    per_epoch, total = plan_steps(seen, int(c["epochs"]), int(c["batch"]))
+    log(i18n.tr("eng.t.plan", n=len(items), seen=seen, epochs=c['epochs'], batch=c['batch'], total=total))
 
     t0 = time.time()
     log(i18n.tr("eng.t.loading"))
@@ -454,7 +493,7 @@ def train(cfg):
 
     for epoch in range(start_epoch, int(c["epochs"]) + 1):
         if batches is None:
-            order = [i for i in range(len(items)) for _ in range(int(c["repeats"]))]
+            order = epoch_order(items)
             rng.shuffle(order)
             # batch > 1 時同一個分桶的才放一起
             batches, pending = [], {}

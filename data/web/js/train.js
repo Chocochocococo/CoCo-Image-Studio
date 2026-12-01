@@ -1,9 +1,10 @@
 // 訓練空間的 03 訓練（server/train.py、core/sdxl_train.py、core/anima_train.py）：SDXL 與 Anima 的 LoRA。
 // 最上面的「設定檔」：整套設定取名字存起來、從清單載入（server/train.py 的 save_config）；
 // 02 打標的訓練紀錄按「用這組設定」也會帶著那次的設定過來（useTrainConfig）。
-// 左欄：資料集、底模（SDXL、Anima 分兩組）、預設（SDXL：使用者 OneTrainer 的 200MB／400MB／一張圖；
+// 左欄：資料集（可以選好幾個：「選擇資料集」跳出視窗，每個照自己的每張重複次數，trainsets.js）、
+// 底模（SDXL、Anima 分兩組）、預設（SDXL：使用者 OneTrainer 的 200MB／400MB／一張圖；
 // Anima：Prodigy／AdamW）、名稱與存放位置、
-// 重複次數、epoch、rank／alpha、從第幾個 epoch 開始存、文字編碼器一起訓練、翻轉、打亂標籤；開始前估步數與時間。
+// epoch、rank／alpha、從第幾個 epoch 開始存、文字編碼器一起訓練、翻轉、打亂標籤；開始前估步數與時間。
 // 最上面切換「LoRA／Slider」：Slider（core/slider_train.py）填中性、正向、反向、錨點四則提示詞，底圖自動畫或選資料集，
 // 步數、rank／alpha、強度。
 // 右邊（整欄可以捲）：進度、loss、學習率、速度、剩幾分鐘、試畫（每則提示詞一列，可以到比較組挑；Slider 是每存一次一排 −2～+2）、
@@ -16,10 +17,13 @@ import {t, translate} from "./i18n.js";
 import {info} from "./hint.js";
 import {pickFolder} from "./setup.js";
 import {openCompare} from "./compare.js";
+import {confirmDialog} from "./confirm.js";
+import {SIZES} from "./options.js";
+import {applyPick, byDir, changedReps, fillRepeats, from02, repOf, same, setsOf, toggle, triggersOf, withRepeats} from "./trainsets.js";
 
 // figs：試畫的縮圖元素（路徑 → figure），每秒重畫時沿用，圖才不會閃
 const T = {ui: null, opts: null, cfg: null, st: null, poll: 0, prev: null, prevTimer: 0, msg: "", figs: new Map()};
-const NUMS = [["repeats", 1, 100, 1], ["epochs", 1, 200, 1], ["rank", 1, 256, 1], ["alpha", 0.1, 256, 0.5], ["save_skip", 0, 200, 1]];
+const NUMS = [["epochs", 1, 200, 1], ["rank", 1, 256, 1], ["alpha", 0.1, 256, 0.5], ["save_skip", 0, 200, 1]];
 const PRESET_KEYS = {sdxl: ["200mb", "400mb", "single"], anima: ["prodigy", "adamw"]};
 const SL_NUMS = [["sl_steps", 50, 5000, 50], ["sl_guidance", 0.5, 10, 0.5], ["sl_rank", 1, 128, 1], ["sl_alpha", 0.1, 128, 0.5]];
 // 成對圖片：沒有「強度」（方向直接是兩張圖的差別）；步數另外記（學得快，預設 200，server/train.py 的 sl_pair_steps）
@@ -60,20 +64,20 @@ export async function showTrain() {
   if (T.opts.error) { $("trPanel").replaceChildren(h("p.hint.warn", {text: T.opts.error})); return; }
   T.st = T.opts.state;
   if (!T.cfg) {
-    T.cfg = {...T.opts.last};
-    T.cfg.dataset ||= T.ui.dsdir || T.opts.datasets[0] || "";
+    T.cfg = {...T.opts.last, datasets: setsOf(T.opts.last)};
+    const first = T.ui.dsdir || T.opts.datasets[0];
+    if (!T.cfg.datasets.length && first) T.cfg.datasets = [{dir: first, repeats: 0}];
   }
-  // 剛在 02 打標開的資料集：直接拿來訓練
+  // 剛在 02 打標開的資料集：直接拿來訓練（已經在清單裡就照舊）
   if (!T.st?.running && T.ui.dsdir && T.ui.dsdir !== T.dsSeen) {
     T.dsSeen = T.ui.dsdir;
-    T.cfg.dataset = T.ui.dsdir;
+    T.cfg.datasets = from02(T.cfg.datasets, T.ui.dsdir);
   }
   // 02 打標的訓練紀錄按了「用這組設定」：整套換成那次的（資料集也是那次的，重複次數寫回資料集）；
   // 不然每張重複幾次照資料集現在的設定（使用者回報：在 02 改了，回 03 還是舊的）
   if (T.pending && !T.st?.running) {
-    Object.assign(T.cfg, T.pending);
+    loadCfg(T.pending);
     T.cfgMsg = t("tr.cfgLoaded", {name: T.pending.name || ""});
-    saveRepeats();
   } else if (!T.st?.running) {
     useRepeats();
   }
@@ -92,17 +96,140 @@ export function useTrainConfig(cfg) {
   location.hash = "#train";
 }
 
-// 每張重複幾次就是資料集的設定（02 打標的資料集設定）：資料集有設定就照它的，這裡改了寫回資料集，兩邊永遠同一個數字
+// 每張重複幾次就是資料集的設定（02 打標的資料集設定）：資料集有設定就照它的，這裡改了寫回資料集，兩邊永遠同一個數字。
+// 資料集還沒設定的用上次的次數
 function useRepeats() {
-  const r = T.opts?.ds_repeats?.[T.cfg.dataset];
-  if (r) T.cfg.repeats = r;
+  T.cfg.datasets = withRepeats(T.cfg.datasets || [], T.opts?.ds_repeats, Number(T.cfg.repeats) || 4);
 }
 
-function saveRepeats() {
-  const ds = T.cfg.dataset, r = Number(T.cfg.repeats);
-  if (!ds || !r || !T.opts || T.opts.ds_repeats?.[ds] === r) return;
-  (T.opts.ds_repeats ||= {})[ds] = r;
-  post("/api/dataset/library", {op: "update", dir: ds, repeats: r}).catch(() => { /* 寫不回去只影響下次打開 */ });
+// 只寫回給的那幾個（在 03 改了哪一個就寫哪一個；載入一整套設定時全部）：沒設定過的資料集不要被順手寫進去
+function saveRepeats(sets = T.cfg.datasets || []) {
+  if (!T.opts) return;
+  for (const s of changedReps(sets, T.opts.ds_repeats)) {
+    (T.opts.ds_repeats ||= {})[s.dir] = s.repeats;
+    post("/api/dataset/library", {op: "update", dir: s.dir, repeats: s.repeats}).catch(() => { /* 寫不回去只影響下次打開 */ });
+  }
+}
+
+// 載入一整套設定（設定檔、02 打標的「用這組設定」）：資料集與次數用那次的（以前的設定只有一個資料集），次數寫回資料集
+function loadCfg(cfg) {
+  Object.assign(T.cfg, cfg, {datasets: fillRepeats(setsOf(cfg), T.opts.ds_repeats, Number(cfg.repeats) || 4)});
+  delete T.cfg.dataset;
+  saveRepeats();
+}
+
+// 資料集：可以選好幾個（「選擇資料集」跳出視窗），一個一列：名稱、張數、每張重複次數、拿掉
+function setsField(running) {
+  const sets = T.cfg.datasets || [];
+  return h("div.rfsec", {id: "trSets"},
+    h("div.rflab", {}, h("b", {"data-i18n": "tr.dataset"}), h("span.sp"),
+      h("button.pill", {type: "button", id: "trPickSets", disabled: running, "data-i18n": "tr.pickSets", on: {click: openSetPicker}})),
+    sets.length ? h("div.trsets", {}, sets.map(s => {
+      const name = s.dir.split(/[\\/]/).filter(Boolean).pop() || s.dir, n = byDir(T.opts.ds_counts, s.dir);
+      return h("div.trset", {title: s.dir},
+        h("b", {text: name}),
+        h("span.small.dim", {text: n == null ? "" : t("tr.setCount", {n})}),
+        h("label.trsetrep", {}, h("span.small", {"data-i18n": "tr.setRepeats"}),
+          h("input.find", {type: "number", min: "1", max: "100", step: "1", value: String(s.repeats), disabled: running,
+                           "aria-label": t("tr.setRepeatsOf", {name}), on: {change: e => {
+                             s.repeats = Math.min(100, Math.max(1, Math.round(Number(e.target.value)) || 1));
+                             e.target.value = String(s.repeats);
+                             saveRepeats([s]);
+                             set("datasets", T.cfg.datasets);
+                           }}})),
+        h("button.mini", {type: "button", disabled: running, "aria-label": t("tr.setRemove", {name}), text: "×",
+                          on: {click: () => set("datasets", T.cfg.datasets.filter(x => x !== s), true)}}));
+    })) : h("p.hint", {"data-i18n": "tr.noSets"}));
+}
+
+// 試畫加上資料集的觸發詞（使用者要求，預設勾）：下面寫會加哪些（好幾個資料集全部加），資料集都沒設定就說沒有
+function triggerChk(running) {
+  const words = triggersOf(T.cfg.datasets || [], T.opts.ds_triggers);
+  const [btn, hint] = info("tr.sampleTriggerHint");
+  return h("div", {id: "trTrigger"},
+    h("div.rflab", {},
+      h("label.dschk.trtrigchk", {}, h("input", {type: "checkbox", checked: !!T.cfg.sample_trigger, disabled: running,
+                                                 on: {change: e => set("sample_trigger", e.target.checked)}}),
+        h("span", {}, h("span", {"data-i18n": "tr.sampleTrigger"}),
+          h("span.small.dim.trtrig", {text: words.length ? words.join(", ") : t("tr.noTrigger")}))), btn),
+    hint);
+}
+
+// 試畫的尺寸（使用者要求）：寬 × 高，範圍與 16 的倍數跟生成台一樣（伺服器再對齊一次，server/refine.snap）；
+// 選單是生成台的常用尺寸（直的、橫的都列）
+const snapSize = v => Math.min(4096, Math.max(256, Math.round((Number(v) || 1024) / 16) * 16));
+function sampleSize(running) {
+  const c = T.cfg, w = c.sample_w || 1024, ht = c.sample_h || 1024;
+  const num = k => h("input.find", {type: "number", min: "256", max: "4096", step: "16", value: String(c[k] || 1024), disabled: running,
+                                    "data-i18n-aria": `tr.${k}`, on: {change: e => {
+                                      const v = snapSize(e.target.value);
+                                      e.target.value = String(v);
+                                      set(k, v, true);
+                                    }}});
+  const sizes = SIZES.flatMap(([r, a, b]) => a === b ? [[r, a, b]] : [[r, a, b], [r.replace(/(\d+):(\d+)/, "$2:$1"), b, a]]);
+  const known = sizes.some(([, a, b]) => a === w && b === ht);
+  const pick = h("select.find", {"data-i18n-aria": "tr.sizePick", disabled: running, on: {change: e => {
+    const [a, b] = e.target.value.split("x").map(Number);
+    if (a && b) { c.sample_w = a; set("sample_h", b, true); }
+  }}},
+    known ? null : h("option", {value: "", selected: true, text: t("tr.sizeCustom")}),
+    sizes.map(([r, a, b]) => h("option", {value: `${a}x${b}`, selected: a === w && b === ht, text: `${r} · ${a}×${b}`})));
+  return h("div.dsrow.trsize", {}, num("sample_w"), h("span.dim", {text: "×", "aria-hidden": "true"}), num("sample_h"), pick);
+}
+
+// 選資料集的視窗（使用者要求：像資源庫挑模型那樣跳出來點選）：01 資料集清單裡的都列出來，點一下選或取消，可以選好幾個；
+// 清單照點的順序（第一個的第一張圖是試畫的預設提示詞）
+function openSetPicker() {
+  const back = document.activeElement;
+  let pick = (T.cfg.datasets || []).map(s => s.dir);
+  const el = h("div.assets.confirm", {role: "dialog", "aria-modal": "true", "aria-labelledby": "trSetsTitle"});
+  const close = () => {
+    removeEventListener("keydown", onKey, true);
+    el.remove();
+    document.body.classList.remove("viewing");
+    back?.focus?.();
+  };
+  const onKey = e => {
+    if (e.key === "Escape" && document.body.lastElementChild === el) { e.preventDefault(); e.stopPropagation(); close(); }
+  };
+  const list = h("div.tdslist", {role: "list"});
+  const use = h("button.pill.primary", {type: "button", on: {click: () => {
+    close();
+    set("datasets", applyPick(T.cfg.datasets || [], pick, d => repOf(T.opts.ds_repeats, d) || Number(T.cfg.repeats) || 4), true);
+  }}});
+  const mark = () => {
+    for (const b of list.querySelectorAll(".tdsitem")) b.setAttribute("aria-pressed", String(pick.some(d => same(d, b.dataset.path))));
+    use.textContent = t("tr.useSets", {n: pick.length});
+    use.disabled = !pick.length;
+  };
+  get("/api/dataset/library").then(d => {
+    const items = (d.items || []).filter(it => !it.missing);
+    for (const it of items) {               // 剛讀的張數、觸發詞比較新，按「使用」後那一列與試畫的觸發詞寫這個
+      (T.opts.ds_counts ||= {})[it.path] = it.n;
+      (T.opts.ds_triggers ||= {})[it.path] = it.trigger || "";
+    }
+    if (!items.length) { list.replaceChildren(h("p.dim.small", {text: t("tr.noLibrary")})); return; }
+    list.replaceChildren(...items.map(it => h("button.tdsitem", {type: "button", title: it.path, "data-path": it.path,
+      on: {click: () => { pick = toggle(pick, it.path); mark(); }}},
+      h("span.tdscover", {}, it.cover
+        ? h("img", {src: `/api/dataset/thumb?dir=${encodeURIComponent(it.path)}&path=${encodeURIComponent(it.cover)}&v=${it.cover_v}`,
+                    alt: "", loading: "lazy"}) : null),
+      h("span.tdsname", {}, h("b", {text: it.name}), h("span.small.dim", {text: t("dsl.count", {n: it.n, tagged: it.tagged})})),
+      h("span.c.small.dim", {text: it.path}))));
+    mark();
+  }).catch(e => list.replaceChildren(h("p.hint.warn", {text: e.message})));
+  mark();
+  el.addEventListener("click", e => { if (e.target === el) close(); });
+  el.append(h("div.apanel.cfpanel.tdspanel.trsetpick", {},
+    h("div.rhd", {}, h("h2.title", {id: "trSetsTitle", "data-i18n": "tr.pickSets"})),
+    list,
+    h("div.sfoot", {}, h("span.sp"),
+      h("button.pill", {type: "button", "data-i18n": "cf.cancel", on: {click: close}}), use)));
+  translate(el);
+  addEventListener("keydown", onKey, true);
+  document.body.append(el);
+  document.body.classList.add("viewing");
+  use.focus();
 }
 
 // ── 左欄 ──
@@ -126,10 +253,6 @@ function drawPanel() {
   const kinds = h("div.seg", {id: "trKind", role: "group", "data-i18n-aria": "tr.kind"}, ["lora", "slider"].map(k => h("button", {
     type: "button", disabled: running, "aria-pressed": String((c.kind || "lora") === k), "data-i18n": `tr.kind.${k}`,
     on: {click: () => set("kind", k, true)}})));
-  const datasets = [...new Set([c.dataset, ...T.opts.datasets].filter(Boolean))];
-  const ds = h("select.find", {"data-i18n-aria": "tr.dataset", disabled: running,
-                              on: {change: e => { T.cfg.dataset = e.target.value; useRepeats(); set("dataset", e.target.value, true); }}},
-    datasets.map(d => h("option", {value: d, selected: d === c.dataset, text: d.split(/[\\/]/).pop()})));
   const model = h("select.find", {"data-i18n-aria": "tr.model", disabled: running, on: {change: e => pickModel(e.target.value)}},
     T.opts.models.length ? Object.keys(ARCH_LABEL).map(a => {
       const list = T.opts.models.filter(m => m.arch === a);
@@ -142,7 +265,7 @@ function drawPanel() {
   const numGrid = (list, after) => h("div.dsgrid2", {}, list.map(([k, lo, hi, step]) => h("label.dsfield", {},
     h("span", {"data-i18n": `tr.${k}`}),
     h("input.find", {type: "number", min: String(lo), max: String(hi), step: String(step), value: String(c[k] ?? ""), disabled: running,
-                     on: {change: e => { set(k, Number(e.target.value)); if (k === "repeats") saveRepeats(); if (after) after(); }}}))));
+                     on: {change: e => { set(k, Number(e.target.value)); if (after) after(); }}}))));
   const chk = (k, lab) => h("label.dschk", {}, h("input", {type: "checkbox", checked: !!c[k], disabled: running,
                                                               on: {change: e => set(k, e.target.checked, k === "shuffle_tags" || k === "sample")}}),
     h("span", {"data-i18n": lab}));
@@ -222,7 +345,7 @@ function drawPanel() {
     chkHint("sl_quality", "tr.sl_quality", "tr.sl_qualityHint"),
     chkHint("sl_sfw", "tr.sl_sfw", "tr.sl_sfwHint"),
   ] : [
-    field("tr.dataset", ds),
+    setsField(running),
     field("tr.model", model, "tr.modelHint"),
     field("tr.preset", presets, arch === "anima" ? "tr.presetHintAnima" : "tr.presetHint"),
     nameBlock,
@@ -238,12 +361,14 @@ function drawPanel() {
   box.replaceChildren(...[
     ...head, ...body,
     chk("sample", "tr.sample"),
+    c.sample && !slider ? triggerChk(running) : null,
+    c.sample && !slider ? field("tr.sampleSize", sampleSize(running)) : null,
     c.sample ? field("tr.samplePrompts", promptBoxes(), slider ? "tr.sl.sampleHint" : "tr.samplePromptsHint") : null,
     chkHint("keep_state", "tr.keepState", "tr.keepStateHint"),
     h("div.rfsec", {}, h("p.hint", {id: "trPreview"}),
       h("div.rflab", {},
         running ? h("button.pill", {type: "button", "data-i18n": "tr.stop", on: {click: stop}})
-          : h("button.pill.primary", {type: "button", "data-i18n": "tr.start", on: {click: start}}),
+          : h("button.pill.primary", {type: "button", "data-i18n": "tr.start", on: {click: () => start()}}),
         h("span.msg", {id: "trMsg", role: "status", text: T.msg}))),
   ].filter(Boolean));
   translate(box);
@@ -257,8 +382,7 @@ function savedRow(running) {
   const pick = h("select.find", {"data-i18n-aria": "tr.cfgLoad", disabled: running || !list.length, on: {change: e => {
     const it = list.find(x => x.name === e.target.value);
     if (!it) return;
-    Object.assign(T.cfg, it.cfg);
-    saveRepeats();
+    loadCfg(it.cfg);
     Object.assign(T, {cfgName: it.name, delArm: false, cfgMsg: t("tr.cfgLoaded", {name: it.name})});
     drawPanel();
     clearTimeout(T.prevTimer);
@@ -342,7 +466,7 @@ async function resumeGo(p, more) {
 // 成對圖輔助：用 Qwen 修圖把一個資料夾的圖改成正向版與反向版，做好自動填進上面的兩個資料夾
 function pairMaker(running) {
   const st = PM.st, busy = running || st?.running;
-  PM.src ||= T.cfg.dataset || T.opts.datasets[0] || "";
+  PM.src ||= T.cfg.datasets?.[0]?.dir || T.opts.datasets[0] || "";
   // 預設官方的 Qwen Image 2.1（檔名有 qwen_image 的），沒有才用第一個（別人微調的不一定只改要改的地方）
   PM.model ||= (T.opts.qwen_models?.find(m => /qwen[_-]?image/i.test(m.name)) || T.opts.qwen_models?.[0])?.path || "";
   PM.prompts ||= T.cfg.sl_neutral || "1girl, solo";
@@ -475,8 +599,18 @@ function showPreview() {
   if (ta) ta.placeholder = p?.default_prompt || "";      // 空白時用的提示詞（資料集第一張圖的標籤；Slider 是中性提示詞）
 }
 
-async function start() {
-  const d = await post("/api/train/start", T.cfg).catch(e => ({error: e.message}));
+async function start(overwrite = false) {
+  // 只認 true：按鈕的點擊事件不能被當成「確定蓋掉」
+  const d = await post("/api/train/start", overwrite === true ? {...T.cfg, overwrite: true} : T.cfg).catch(e => ({error: e.message}));
+  if (d.confirm) {
+    // 這個名稱練過：先問，確定了舊的丟進資源回收筒再開始（取消就什麼都不動）
+    const key = d.n ? (d.progress ? "tr.retrain.both" : "tr.retrain.files") : "tr.retrain.progress";
+    const ok = await confirmDialog({title: t("tr.retrain.title", {name: d.name}),
+                                    body: [h("p", {text: t(key, {name: d.name, n: d.n})}), h("p", {text: t("tr.retrain.tip")})],
+                                    ok: t("tr.retrain.ok")});
+    if (ok) start(true);
+    return;
+  }
   if (d.error) { T.msg = d.error; const m = $("trMsg"); if (m) { m.textContent = d.error; m.dataset.kind = "err"; } return; }
   T.msg = "";
   T.figs.clear();

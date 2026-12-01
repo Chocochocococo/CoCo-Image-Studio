@@ -16,12 +16,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import static
-from . import (assets, compare, controlnet, dataset, eagle, train, edit, explore, fileops, install, jobqueue, kra, lorahash, modeldl, pairmaker, presets, recipes,
-               refine, rembg, shortcut, trash, upscalers, usage, usertags)
-from .library import build_query, lib_facets, make_thumb, open_folder, reveal, run_index, thumb_ver
-from .prompts import extract_loras, tag_lookup, tag_search
-from .resources import (KINDS, ROOT_KINDS, browse, detectors, model_arch, res_cover_path, res_dirs, res_scan, root_folders, set_kind,
-                        resolve_lora)
+from . import (assets, civitai, compare, controlnet, dataset, eagle, train, edit, explore, fileops, imports, install, jobqueue, kra, lorahash, mcp,
+               mcporg, modeldl, nsfw, pairmaker, presets, readimg, recipes, refine, regions, rembg, shortcut, sketch, trash, updates, upscalers, usage,
+               usertags)
+from .library import build_query, eagle_sources, expand_folders, lib_facets, make_thumb, open_folder, reveal, run_index, thumb_ver
+from .prompts import extract_loras, strip_comments, tag_browse, tag_lookup, tag_search
+from .resources import (KINDS, ROOT_KINDS, _real, browse, detectors, model_arch, res_allowed, res_cover_path, res_dirs, res_scan, root_folders,
+                        set_kind, resolve_lora)
 from .security import _is_loopback_netloc, _is_loopback_origin, _is_same_site_request
 from .settings_api import arch_switch, settings_out, update_settings
 from .state import (API_TOKEN, APP_VERSION, C, DB_WRITE_LOCK, EDIT_REQUEST_BODY, INDEX_STATE, MAX_REQUEST_BODY,
@@ -65,7 +66,8 @@ CLIENT_GONE = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)
 # flow 架構的 shift 一個架構記一格：欄位與官方預設（前端 web/js/options.js 的 shiftKey 同一張表）
 SHIFT_FIELDS = {"anima": ("ANIMA_SHIFT", 3.0), "zimage": ("ZIMAGE_SHIFT", 6.0), "krea2": ("KREA2_SHIFT", 3.16),
                 "qwen21": ("QWEN21_SHIFT", 2.0), "klein4": ("FLUX2_SHIFT", 9.89), "klein9": ("FLUX2_SHIFT", 9.89),
-                "flux1": ("FLUX1_SHIFT", 3.16), "flux1s": ("FLUX1S_SHIFT", 1.0), "kontext": ("FLUX1_SHIFT", 3.16)}
+                "flux1": ("FLUX1_SHIFT", 3.16), "flux1s": ("FLUX1S_SHIFT", 1.0), "kontext": ("FLUX1_SHIFT", 3.16),
+                "moss": ("MOSS_SHIFT", 5.0)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -201,13 +203,16 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("model", "lora", "folder", "root"):
                     if k in multi:
                         p[k] = multi[k]
+                if "folder" in p:
+                    p["folder"] = expand_folders(self.con, p["folder"])   # Eagle 的資料夾連子資料夾一起
                 where, args, sort = build_query(p)
                 off = int(p.get("offset") or 0)
                 total = self.con.execute(
                     f"SELECT COUNT(*) FROM images{where}", args).fetchone()[0]
                 rows = self.con.execute(
                     f"""SELECT id, filename, path, mtime, width, height,
-                               rating, model, seed, prompt FROM images{where}
+                               rating, model, seed, prompt,
+                               EXISTS(SELECT 1 FROM eagle e WHERE e.path = images.path) AS eagle FROM images{where}
                         ORDER BY {sort} LIMIT ? OFFSET ?""",
                     args + [PAGE_SIZE, off]).fetchall()
                 items = []
@@ -303,6 +308,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"model": explore.model_status(), "index": explore.index_status(),
                         "sources": SET.load().get("REF_SOURCES") or []})
 
+        elif u.path == "/api/nsfw":
+            # 圖庫的 NSFW 分級（server/nsfw.py）：前端每隔幾秒問一次，ver 跟它手上的不一樣才附上分級
+            st = nsfw.status(self.con)
+            if str(p.get("ver", "")) != str(st["ver"]):
+                st["levels"] = nsfw.levels(self.con)
+            self._json(st)
+
         elif u.path == "/api/explore/ref/detail":
             # 參考圖的詳細資料（跟 /api/detail 同格式，看大圖直接用）
             try:
@@ -360,11 +372,22 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/index_state":
             self._json(dict(INDEX_STATE))
 
+        elif u.path == "/api/mcp/setup":
+            # ⚙ 設定 → AI 助理的「複製設定」（頁面用，不含通行碼；AI 用的 API 是 POST /api/mcp/…，見 _mcp_post）
+            self._json(mcp.setup_info())
+
+        elif u.path == "/api/mcp/bundle":
+            # ⚙ 設定 → AI 助理的「下載安裝檔」：Claude 桌面版的 .mcpb（照這台的 CoCo 資料夾產生，不含通行碼）
+            self._bytes(mcp.bundle(), "application/zip", cache=False)
+
         elif u.path == "/api/settings":
             self._json(settings_out())
 
         elif u.path == "/api/install":
             self._json(install.status())
+
+        elif u.path == "/api/update":
+            self._json(updates.status())
 
         elif u.path == "/api/shortcut":
             try:
@@ -378,6 +401,16 @@ class Handler(BaseHTTPRequestHandler):
                 (qs.get("q") or [""])[0],
                 int((qs.get("limit") or ["15"])[0]))})
 
+        elif u.path == "/api/tags/browse":
+            # 資源庫 → 標籤 →「內建標籤庫」：照分類瀏覽內建庫，使用次數多的在前（server/prompts.tag_browse）
+            qs = parse_qs(u.query)
+            arg = lambda k, d="": (qs.get(k) or [d])[0]
+            try:
+                self._json(tag_browse(arg("cat"), arg("q"), int(arg("offset", "0")), int(arg("limit", "120")),
+                                      arg("zh", "1") != "0", arg("sfw", "1") != "0"))
+            except ValueError:
+                self._json({"error": tr("srv.badFormat")})
+
         elif u.path == "/api/vars":
             self._json({"vars": vars_read()})
 
@@ -390,6 +423,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(usertags.candidates(self.con))
         elif u.path == "/api/mytags/ignored":
             self._json(usertags.ignored_list())
+        elif u.path == "/api/mytags/cat":
+            # 一個自訂分類的標籤（資源庫 → 標籤 → 分類）
+            try:
+                self._json(usertags.cat_detail(int((parse_qs(u.query).get("id") or ["0"])[0])))
+            except ValueError:
+                self._json({"error": tr("srv.ut.catNotFound")})
 
         elif u.path == "/api/wildcards":
             self._json({"files": wc_list(),
@@ -411,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
                 path = resolve_lora(p["name"]) or ""
             c = (assets.custom_cover(p.get("kind", "model"), path)
                  or res_cover_path(p.get("kind", "model"), path)) if path else None
+            # 在資源庫從 Civitai 查到時下載的預覽圖（server/civitai.py）：一樣只收資源資料夾裡的檔
+            if not c and path and p.get("kind") in civitai.KINDS and res_allowed(p["kind"], path):
+                c = civitai.cover_file(civitai.cached(assets.note_key(p["kind"], Path(path).name), path))
             if not c:
                 return self._json({"error": tr("srv.noCover")}, 404)
             # thumb=1：資源庫的卡片用縮圖（civitai 的封面常是好幾千像素的原圖），
@@ -451,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
                 roots = [str(Path(d)) for d in GI.SCAN_DIRS]
             except Exception:
                 roots = []
-            self._json(lib_facets(self.con, roots))
+            self._json(lib_facets(self.con, roots, [s["path"] for s in eagle_sources()]))
 
         elif u.path == "/api/res/home":
             # CoCo 自己的模型資料夾與每一格（設定畫面用）
@@ -471,7 +513,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": tr("srv.badKind", kinds=" / ".join(KINDS))}, 400)
             arch = model_arch(SET.load().get("MODEL") or "")
             self._json({"items": assets.asset_list(self.con, kind, arch),
-                        "arch": arch, "dirs": [str(d) for d in res_dirs(kind)]})
+                        "arch": arch, "dirs": [str(d) for d in res_dirs(kind)],
+                        "allTags": assets.all_tags(),           # 自訂標籤（各分頁共用）：加標籤時的自動完成
+                        "civitaiKey": civitai.has_key()})       # 有沒有 Civitai 的 API 金鑰（金鑰本身不送）
+
+        elif u.path == "/api/assets/civitai/status":
+            self._json(civitai.status())
+
+        elif u.path == "/api/civitai/key":
+            self._json({"set": civitai.has_key()})
 
         elif u.path == "/api/assets/images":
             self._json({"items": assets.used_images(self.con, p.get("kind", ""), p.get("key", ""))})
@@ -498,6 +548,10 @@ class Handler(BaseHTTPRequestHandler):
             d["loras"] = json.loads(d.get("loras") or "[]")
             d["extra"] = json.loads(d.get("extra") or "{}")
             d["exists"] = Path(d["path"]).exists()
+            # 從 Eagle 檔案庫來的：看大圖顯示 Eagle 的標籤、來源，「在 Eagle 中開啟」，不給搬移、丟回收桶
+            e = self.con.execute("SELECT eid, lib, tags, url FROM eagle WHERE path = ?", (d["path"],)).fetchone()
+            if e:
+                d["eagle"] = {"id": e["eid"], "lib": e["lib"], "tags": json.loads(e["tags"] or "[]"), "url": explore.web_url(e["url"])}
             self._json(d)
 
         elif u.path == "/api/edit/project":
@@ -523,6 +577,10 @@ class Handler(BaseHTTPRequestHandler):
 
         elif u.path == "/api/trash":
             self._json(trash.list_items())
+
+        elif u.path == "/api/ailog":
+            # AI 整理紀錄（圖庫「⋯」，server/mcporg.py）：AI 助理做過的每一次整理，可以復原
+            self._json(mcporg.log_list())
 
         elif u.path == "/api/trash/thumb":
             try:
@@ -568,7 +626,8 @@ class Handler(BaseHTTPRequestHandler):
             return plan
         if not WORKER.submit(plan["load"], plan["jobs"]):
             return {"error": tr("srv.h.busy")}
-        r = {"ok": True, "queued": len(plan["jobs"])}
+        # batch：進度表裡這一批的編號（AI 助理用它查結果，server/mcp.py）。送出成功後在跑，別的送出進不來，讀到的就是這一批
+        r = {"ok": True, "queued": len(plan["jobs"]), "batch": WORKER.batch}
         if plan["warns"]:
             r["warn"] = "；".join(plan["warns"])
         return r
@@ -588,12 +647,16 @@ class Handler(BaseHTTPRequestHandler):
         # FLUX.1 dev 3.16、schnell 1）：跟著這次的模型
         shift_field, shift_default = SHIFT_FIELDS.get(model_arch(model), SHIFT_FIELDS["anima"])
 
+        # # 註解生成前一律拿掉（prompts.strip_comments，2026-11-17）：生成台、精修、批次精修、排程、成對圖都經過這裡。
+        # 有動態語法的前端已經展開過（core/template.tidy 拿掉了），這裡是沒有動態語法的提示詞與負面提示詞
         prompts = data.get("prompts")
         if not prompts:
-            p = (data.get("prompt") or cfg.get("PROMPT") or "").strip()
+            p = strip_comments(data.get("prompt") or cfg.get("PROMPT") or "").strip()
             if not p:
                 return {"error": tr("srv.h.emptyPrompt")}
             prompts = [p]
+        else:
+            prompts = [strip_comments(p) for p in prompts]
         # 數字都在伺服器這邊再檢查一次（R17）：不是數字的回錯誤，超出範圍的夾回去並提醒
         warns = []
         nums = {}
@@ -667,11 +730,19 @@ class Handler(BaseHTTPRequestHandler):
             init = {"init_image": src["path"], "strength": min(1.0, max(0.05, strength))}
             width = refine.snap(data.get("width") or src["width"])
             height = refine.snap(data.get("height") or src["height"])
-            # 用指示修圖（Qwen Image 2.1、FLUX.2 klein 或 FLUX.1 Kontext）：這張圖當條件，從頭畫一張照指示改過的；
+            # 用指示修圖（Qwen Image 2.1、FLUX.2 klein、FLUX.1 Kontext 或 MOSS-Image）：這張圖當條件，從頭畫一張照指示改過的；
             # 大小照精修頁送來的（預設跟原圖一樣）
             if data.get("edit"):
                 if model_arch(model) not in refine.EDIT_ARCHS:
                     return {"error": tr("srv.h.needEditModel")}
+                # MOSS-Image 沒有官方的修圖模型：修圖時自動套上社群的修圖 LoRA（core/moss.py 的「用指示修圖」）。
+                # 放進這次的 LoRA 清單，之後一般的生成清單裡沒有它，工作行程照常拿掉（apply_loras）
+                if model_arch(model) == "moss":
+                    edit_lora = assets.moss_edit_lora()
+                    if not edit_lora:
+                        return {"error": tr("srv.h.mossEditLora", file=assets.EDIT_LORA)}
+                    if not any(Path(p).name == Path(edit_lora).name for p, _ in loras):
+                        loras = [*(list(x) for x in loras), [edit_lora, 1.0]]
                 init = {"edit_image": src["path"]}
                 # 其他參考圖（圖2、圖3）：一樣只收圖庫的 id
                 refs = data.get("edit_refs") or []
@@ -685,17 +756,21 @@ class Handler(BaseHTTPRequestHandler):
                     paths.append(r["path"])
                 if paths:
                     init["edit_refs"] = paths
+                # 只改塗到的地方（core/pipeline._inpaint）：結果貼回原圖，大小一律照原圖、不對齊 16（「約 100 萬像素」不適用）。
+                # 整張圖只在裁切與貼回時用到，交給模型的是裁出來、照模型的工作大小縮放的那塊；
+                # 對齊 16 的話寬高不是 16 倍數的原圖會整張重新取樣，範圍外就不是原本的像素了
+                if data.get("mask"):
+                    width, height = int(src["width"]), int(src["height"])
+                    m = refine.mask_opts(data, (width, height))
+                    if "error" in m:
+                        return m
+                    init.update(m, inpaint_area="masked")
             # 局部重繪：遮罩是精修頁畫的 PNG（data URL）
             elif data.get("mask"):
-                m = refine.save_mask(data["mask"], (width, height))
+                m = refine.mask_opts(data, (width, height))
                 if "error" in m:
                     return m
-                try:
-                    blur = max(0, min(64, int(data.get("mask_blur", 8))))
-                except (TypeError, ValueError):
-                    blur = 8
-                init.update(mask_image=m["path"], mask_blur=blur,
-                            inpaint_area="masked" if data.get("inpaint_area") == "masked" else "whole",
+                init.update(m, inpaint_area="masked" if data.get("inpaint_area") == "masked" else "whole",
                             inpaint_fill="fill" if data.get("inpaint_fill") == "fill" else "original")
                 # 塗色：蓋在底圖上當起點（只在遮罩裡有用）
                 if data.get("sketch"):
@@ -766,6 +841,24 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 warns.append(tr("srv.h.noDetectorAuto"))
 
+        # Hires fix（生成台；core/pipeline._hires_fix，使用者要求 2026-12-01）：一般生成才做，SD 1.5 以外的架構。
+        # 生成台送開關與數值（排程記下當下的）；API、AI 助理沒送就照設定
+        hires = None
+        hraw = data.get("hires", cfg.get("HIRES"))
+        if not init and hraw:
+            harch = model_arch(model)
+            if harch not in upscalers.HIRES_ARCHS:
+                warns.append(tr("srv.h.hiresArch"))
+            else:
+                hj = upscalers.hires_job(hraw, cfg, int(width), int(height))
+                if "error" in hj:
+                    k, a = hj["error"]
+                    return {"error": tr(k, **a)}
+                hires = hj["hires"]
+                if "warn" in hj:
+                    k, a = hj["warn"]
+                    warns.append(tr(k, **a))
+
         # ControlNet（server/controlnet.py）：生成台的參考圖只用在一般生成；精修的擴圖、局部重繪可以用 union 的「重繪」
         cn_jobs = []
         sdxl = model_arch(model) == "sdxl"
@@ -783,6 +876,18 @@ class Handler(BaseHTTPRequestHandler):
                         return j
                     j["resize"] = "fit" if u.get("resize") == "fit" else "crop"
                     cn_jobs.append(j)
+        # 分區提示詞（server/regions.py、core/regions.py）：只用在一般生成、SDXL。方框裡的 <lora:…> 整張套用，另外提醒
+        rg_jobs, rg_loras = [], []
+        if data.get("regions") and not init:
+            rg = regions.clean(data.get("regions"))
+            if "error" in rg:
+                return rg
+            if rg["items"] and not sdxl:
+                warns.append(tr("srv.rg.sdxlOnly"))
+            elif rg["items"]:
+                rg_jobs, rg_loras = rg["items"], rg["loras"]
+                if rg_loras:
+                    warns.append(tr("srv.rg.lora"))
         if init and data.get("cn_repaint") and ("mask_image" in init or "outpaint" in init):
             um = controlnet.union_model()
             if not sdxl:
@@ -794,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "scale": controlnet.clamp(data.get("cn_repaint_scale"), 0, 2, 1.0)}
 
         # 品質標籤與預設負面（server/presets.py）：開關存在設定裡，關掉會記住
-        negative = data.get("negative", cfg.get("NEGATIVE", ""))
+        negative = strip_comments(data.get("negative", cfg.get("NEGATIVE", "")))
         use_preset = bool(data.get("preset", cfg.get("QUALITY_PRESET", True)))
         preset = presets.resolve(model, model_arch(model)) if use_preset else None
 
@@ -809,10 +914,11 @@ class Handler(BaseHTTPRequestHandler):
                 _hashes[path] = lorahash.short(path)
             return _hashes[path]
         logical_index = 0
-        # Embeddings（core/embeddings.py）：提示詞裡寫檔名就套用。跟模型架構不合的不帶，另外提醒
+        # Embeddings（core/embeddings.py）：提示詞裡寫檔名或資源庫顯示的觸發詞就套用（assets.embedding_words）。
+        # 跟模型架構不合的不帶，另外提醒
         import embeddings
         arch_now = model_arch(model)
-        emb_all = [(it["name"], it["path"]) for it in res_scan("embedding")]
+        emb_words = assets.embedding_words(res_scan("embedding"))
         emb_bad = set()
         for i, pr in enumerate(prompts):
             # 提示詞裡的 <lora:名字:權重> 只對這一則生效，
@@ -827,7 +933,8 @@ class Handler(BaseHTTPRequestHandler):
                 if added["quality"] or added["negative"]:
                     pinfo.update(user_prompt=pr, user_negative=negative)
             job_loras = [list(x) for x in loras]
-            for nm, w in tags:
+            # 方框裡寫的先放，同一個 LoRA 提示詞裡也寫了以提示詞的權重為準
+            for nm, w in [*rg_loras, *tags]:
                 path = resolve_lora(nm)
                 if not path:
                     missing.add(nm)
@@ -838,14 +945,18 @@ class Handler(BaseHTTPRequestHandler):
                         break
                 else:
                     job_loras.append([path, w])
-            job_emb = []
-            for name in sorted(embeddings.used(f"{full_p}\n{full_n}", [x for x, _ in emb_all])):
-                hit = next(((x, pth) for x, pth in emb_all if x.lower() == name), None)
-                ea = assets.asset_arch("embedding", hit[1]) if hit else ""
-                if hit and (not ea or assets.compatible("embedding", ea, arch_now)):
-                    job_emb.append(list(hit))
-                elif hit:
-                    emb_bad.add(hit[0])
+            job_emb, job_alias = [], {}
+            rg_text = "".join(f"\n{r['prompt']}" for r in rg_jobs)
+            for word in sorted(embeddings.used(f"{full_p}\n{full_n}{rg_text}", list(emb_words))):
+                name, path = emb_words[word]
+                ea = assets.asset_arch("embedding", path)
+                if not ea or assets.compatible("embedding", ea, arch_now):
+                    if [name, path] not in job_emb:            # 檔名與觸發詞都寫了：載一次
+                        job_emb.append([name, path])
+                    if word != name.lower():
+                        job_alias[word] = name                 # 觸發詞寫的：子行程也換成同一個 token
+                else:
+                    emb_bad.add(name)
             for k in range(n):
                 if fixed:
                     job_seed = base
@@ -864,6 +975,7 @@ class Handler(BaseHTTPRequestHandler):
                         # 每個 LoRA 的雜湊（Forge 的寫法，存圖時寫進參數；之後改了名字也對得上）
                         "lora_hashes": {Path(p).stem: lora_hash(p) for p, _ in job_loras if lora_hash(p)},
                         "embeddings": job_emb,
+                        **({"embedding_aliases": job_alias} if job_alias else {}),
                         "prompt": full_p,
                         "negative": full_n,
                         **pinfo,
@@ -889,7 +1001,12 @@ class Handler(BaseHTTPRequestHandler):
                         "ngms": float(cfg.get("NGMS") or 0),
                         **init,
                         **({"auto_face": auto_face} if auto_face else {}),
+                        **({"hires": hires} if hires else {}),
                         **({"controlnets": cn_jobs} if cn_jobs else {}),
+                        **({"regions": rg_jobs} if rg_jobs else {}),
+                        # 構圖方式（分區視窗）：混合、分開才帶（一起畫是原本的做法）
+                        **({"regions_compose": data["regions_compose"]}
+                           if rg_jobs and data.get("regions_compose") in ("blend", "apart") else {}),
                     })
                 logical_index += 1
 
@@ -932,6 +1049,8 @@ class Handler(BaseHTTPRequestHandler):
             "vae_fp32": bool(cfg.get("VAE_FP32")),
             # Z-Image 與 bf16 版 Krea 2、Qwen Image 2.1 的主模型用 fp8 存放（⚙ 設定 → 生成；出圖會變，換了要重新載入）
             "fp8_weights": bool(cfg.get("FP8_WEIGHTS")),
+            # MOSS-Image 使用較快的運算（⚙ 設定 → 生成；同 seed 的圖細節會不同，不用重新載入）
+            "moss_fast": bool(cfg.get("MOSS_FAST")),
             "sampler": data.get("sampler", cfg.get("SAMPLER")),
             "schedule": data.get("schedule", cfg.get("SCHEDULE")),
             "shift": nums["shift"],
@@ -1011,9 +1130,9 @@ class Handler(BaseHTTPRequestHandler):
             return r[0] if r else None
         return controlnet.restore_units(recorded, find_lib, find_ref)
 
-    def controlnet_preview(self, data):
-        """參考圖視窗的「看處理結果」：照目前的生成大小裁好、做前處理，回傳縮小的 PNG（data URL）"""
-        import base64
+    def cn_prep(self, data, tmp):
+        """參考圖視窗的前處理（看處理結果、另存處理結果共用）：照目前的生成大小裁好、做前處理，結果寫到 tmp。
+        回傳 {path, type, prep, width, height, got} 或 {error}"""
         path = self.cn_image(data.get("src"))
         if not path:
             return {"error": tr("srv.h.cnRefMissing")}
@@ -1028,22 +1147,56 @@ class Handler(BaseHTTPRequestHandler):
         cfg = SET.load()
         w = refine.snap(data.get("width") or cfg.get("WIDTH") or 1024)
         h = refine.snap(data.get("height") or cfg.get("HEIGHT") or 1024)
+        got = WORKER.ask_cnprep(path, prep, files, tmp, w, h, "fit" if data.get("resize") == "fit" else "crop",
+                                controlnet.clamp(data.get("low"), 1, 254, 100), controlnet.clamp(data.get("high"), 2, 255, 200), typ)
+        if not got.get("ready"):
+            return {"error": got.get("why") or tr("srv.h.prepFail")}
+        return {"path": path, "type": typ, "prep": prep, "width": w, "height": h, "got": got}
+
+    def controlnet_preview(self, data):
+        """參考圖視窗的「看處理結果」：照目前的生成大小裁好、做前處理，回傳縮小的 PNG（data URL）"""
+        import base64
         tmp = Path(tempfile.gettempdir()) / f"coco-cnprep-{secrets.token_hex(6)}.png"
         try:
-            got = WORKER.ask_cnprep(path, prep, files, tmp, w, h, "fit" if data.get("resize") == "fit" else "crop",
-                                    controlnet.clamp(data.get("low"), 1, 254, 100), controlnet.clamp(data.get("high"), 2, 255, 200), typ)
-            if not got.get("ready"):
-                return {"error": got.get("why") or tr("srv.h.prepFail")}
+            r = self.cn_prep(data, tmp)
+            if "error" in r:
+                return r
             from PIL import Image
             import io
             with Image.open(tmp) as im:
                 im.thumbnail((768, 768))
                 buf = io.BytesIO()
                 im.convert("RGB").save(buf, "PNG")
-            return {"png": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(), "width": w, "height": h,
+            got = r["got"]
+            return {"png": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(), "width": r["width"], "height": r["height"],
                     **({"people": got["people"]} if "people" in got else {})}
         finally:
             tmp.unlink(missing_ok=True)
+
+    def controlnet_savemap(self, data):
+        """參考圖視窗的「另存處理結果」：跟看處理結果同一組設定再做一次前處理，原尺寸存進輸出資料夾並加進圖庫，
+        之後可以直接當參考圖（輸入選「姿勢圖」「深度圖」…）。沒經過處理（已經是控制圖、Tile）的不存"""
+        if str(data.get("prep") or "none") in ("none", "tile"):
+            return {"error": tr("srv.h.cnNothing")}
+        tmp = Path(tempfile.gettempdir()) / f"coco-cnprep-{secrets.token_hex(6)}.png"
+        try:
+            r = self.cn_prep(data, tmp)
+            if "error" in r:
+                return r
+            if r["prep"] in ("none", "tile"):
+                return {"error": tr("srv.h.cnNothing")}
+            out = controlnet.save_map(r["path"], tmp, r["type"], r["prep"])
+        finally:
+            tmp.unlink(missing_ok=True)
+        try:
+            import gallery_index as GI
+        except ImportError:
+            from core import gallery_index as GI
+        with DB_WRITE_LOCK:
+            GI.index_file(self.con, out)
+            self.con.commit()
+        row = self.con.execute("SELECT id FROM images WHERE lower(path) = lower(?)", (str(out),)).fetchone()
+        return {"ok": True, "id": row[0] if row else None, "filename": out.name}
 
     @staticmethod
     def naming_preview(pattern, kind="gen"):
@@ -1086,6 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             limit = 200
         exclude = []
+        q_path = ""                       # 以圖找時，那張圖的檔案
         if str(data.get("text") or "").strip():
             got = WORKER.ask_embed_text(explore.model_dir(), str(data["text"]).strip()[:300])
             if not got.get("ready"):
@@ -1097,6 +1251,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not r:
                     return {"error": tr("srv.imgNotFound")}
                 key = explore.lib_key(r["path"])
+                q_path = str(r["path"]).lower()
             else:
                 key = str(data.get("key") or "")
             vec = explore.vector_of(key)
@@ -1113,19 +1268,32 @@ class Handler(BaseHTTPRequestHandler):
                 libs[str(r["path"]).lower()] = r
         econ = explore.db()
         try:
-            refs = explore.ref_rows(econ, [k for k, _ in hits if not k.startswith("lib:")])
+            ref_q = [k for k in exclude if not k.startswith("lib:")]
+            refs = explore.ref_rows(econ, [k for k, _ in hits if not k.startswith("lib:")] + ref_q)
         finally:
             econ.close()
+        if ref_q:
+            q_path = str((refs.get(ref_q[0]) or {}).get("path") or "").lower()
+        # 同一個檔可能兩邊都有：圖庫收了 Eagle 檔案庫，參考圖來源也選了同一個檔案庫。只列一次（比較像的那個）；
+        # 找的那張自己也不列（它在另一邊的那份會是第一名）
+        seen = {q_path} if q_path else set()
+
+        def dup(path):
+            low = str(path).lower()
+            if low in seen:
+                return True
+            seen.add(low)
+            return False
         items = []
         for k, sim in hits:
             if k.startswith("lib:"):
                 r = libs.get(k[4:])
-                if r:
+                if r and not dup(r["path"]):
                     items.append({"kind": "lib", "id": r["id"], "filename": r["filename"], "width": r["width"], "height": r["height"],
                                   "v": thumb_ver(r["path"], r["mtime"]), "model": r["model"], "prompt": r["prompt"], "sim": round(sim, 4)})
             else:
                 r = refs.get(k)
-                if r:
+                if r and not dup(r["path"]):
                     items.append({"kind": "ref", "key": k, "id": r["id"], "name": r["name"], "width": r["w"], "height": r["h"],
                                   "tags": r["tags"], "url": r["url"], "eagle": r["eagle"], "src": r["src"], "sim": round(sim, 4)})
         return {"items": items}
@@ -1163,8 +1331,30 @@ class Handler(BaseHTTPRequestHandler):
             r["warn"] = "；".join(warns)
         return r
 
-    def file_op(self, data):
-        """搬移 / 複製 / 丟進回收桶 / 刪除。回傳統計。"""
+    def _follow_moves(self, moved):
+        """圖庫外的功能（02 打標的搬移）搬了圖庫也有的檔：索引、精修的底圖、比較組、Recipe、資源庫的封面跟著改，
+        跟圖庫自己的搬移（file_op）一樣——不然下次掃描會當成刪掉再新增，評分不見、比較組找不到圖。
+        圖庫裡沒有的路徑什麼都不做。moved：{舊路徑: 新路徑}"""
+        if not moved:
+            return
+        with DB_WRITE_LOCK:
+            for a, b in moved.items():
+                nb = Path(b)
+                cur = self.con.execute("UPDATE images SET path=?, folder=?, filename=? WHERE path=?",
+                                       (str(nb), str(nb.parent), nb.name, a))
+                if not cur.rowcount:          # 設定裡打的路徑大小寫跟磁碟上不同時，索引存的是設定那種寫法
+                    self.con.execute("UPDATE images SET path=?, folder=?, filename=? WHERE lower(path)=lower(?)",
+                                     (str(nb), str(nb.parent), nb.name, a))
+            refine.rename_inits(self.con, moved)
+            self.con.commit()
+        compare.rename_paths(moved)
+        recipes.rename_paths(moved)
+        assets.rename_paths(moved)
+        mcporg.rename_paths(moved)
+
+    def file_op(self, data, remember=True):
+        """搬移 / 複製 / 丟進回收桶 / 刪除。回傳統計。
+        remember：目的地記進「最近用過的目的地」（AI 整理搬的不記，server/mcporg.py）"""
         mode = data.get("mode", "move")
         ids = [int(i) for i in data.get("ids", [])]
         if not ids:
@@ -1184,6 +1374,8 @@ class Handler(BaseHTTPRequestHandler):
             dest = Path(raw)
             if dest.exists() and not dest.is_dir():
                 return {"error": tr("srv.h.destNotDir")}
+            if eagle.library_of(dest):
+                return {"error": tr("srv.eg.readOnlyDest")}
         try:
             dest.mkdir(parents=True, exist_ok=True)
         except Exception as e:
@@ -1194,12 +1386,22 @@ class Handler(BaseHTTPRequestHandler):
         moved = {}          # 舊路徑 → 新路徑，比較組要跟著改
         trashed = {}        # 丟進回收桶的：記原本的位置與索引，之後可以還原（server/trash.py）
         gone_ids = []       # 丟掉的：比較組、封面、精修的底圖要清掉（server/usage.py）
+        eagle_rows = []     # Eagle 的圖：丟回收桶時交給 Eagle 丟進它自己的垃圾桶（_eagle_trash）
         for i in ids:
             r = self._row(i)
             if not r:
                 failed += 1
                 continue
             src = Path(r["path"])
+            if mode == "trash" and eagle.library_of(src):
+                eagle_rows.append((i, r))
+                continue
+            if mode == "move" and eagle.library_of(src):
+                # Eagle 的圖不能搬走（只能複製出去）：要在 Eagle 裡搬，不然 Eagle 的資料對不上
+                failed += 1
+                if len(errs) < 3:
+                    errs.append(f"{src.name}: {tr('srv.eg.readOnly')}")
+                continue
             if not src.exists():
                 # 檔案早就不見了，順手清掉索引
                 self.con.execute("DELETE FROM images WHERE id=?", (i,))
@@ -1245,35 +1447,80 @@ class Handler(BaseHTTPRequestHandler):
                 if len(errs) < 3:
                     errs.append(f"{src.name}: {str(e)[:70]}")
 
+        eagle_done = []
+        if eagle_rows:
+            eagle_done, f, e = self._eagle_trash(eagle_rows)
+            done += len(eagle_done)
+            failed += f
+            errs = (errs + e)[:3]
+            gone_ids += [i for i, _ in eagle_done]
         if mode == "move":
             refine.rename_inits(self.con, moved)     # 跟著這次的交易一起 commit
         self.con.commit()
         trash.record(trashed)
-        cleaned = usage.forget([e["orig"] for e in trashed.values()], gone_ids) if trashed else None
+        gone_paths = [e["orig"] for e in trashed.values()] + [p for _, p in eagle_done]
+        cleaned = usage.forget(gone_paths, gone_ids) if gone_paths else None
         if mode == "move":
             compare.rename_paths(moved)
             recipes.rename_paths(moved)
             assets.rename_paths(moved)
+            mcporg.rename_paths(moved)
 
-        if mode in ("move", "copy"):
+        if mode in ("move", "copy") and remember:
             def remember(ui):                        # 最近用過的目的地：讀、改、存在同一把鎖裡（state.update_ui）
                 ui["dests"] = ([str(dest)] + [d for d in ui.get("dests", []) if d != str(dest)])[:8]
             update_ui(remember)
 
+        # gone：真的丟掉的 id——牆上只拿掉這些（Eagle 沒開、開的不是那個檔案庫時那幾張還在，不能看起來像丟了）
         return {"ok": True, "mode": mode, "done": done, "failed": failed,
-                "errors": errs, "dest": str(dest), **({"cleaned": cleaned} if cleaned else {})}
+                "errors": errs, "dest": str(dest), **({"eagle": len(eagle_done)} if eagle_done else {}),
+                **({"gone": gone_ids} if mode == "trash" else {}), **({"cleaned": cleaned} if cleaned else {})}
+
+    def _eagle_trash(self, rows):
+        """Eagle 檔案庫的圖（[(id, row)]）：照檔案庫分批交給 Eagle 丟進它自己的垃圾桶（eagle.trash_items，在 Eagle 裡可以還原），
+        成功的從圖庫的索引與 Eagle 的表拿掉，讀過的結果也忘掉（explore.forget_eagle，下次掃描不會又收進來）。
+        回傳 (成功的 [(id, 路徑)], 失敗張數, 錯誤)"""
+        by_lib = {}
+        for i, r in rows:
+            p = Path(r["path"])
+            e = self.con.execute("SELECT eid FROM eagle WHERE path = ?", (str(p),)).fetchone()
+            eid = e[0] if e else (p.parent.name[:-5] if p.parent.name.lower().endswith(".info") else "")
+            by_lib.setdefault(str(eagle.library_of(p)), []).append((i, str(p), eid))
+        ok, failed, errs = [], 0, []
+        for lib, items in by_lib.items():
+            good = [x for x in items if x[2]]
+            failed += len(items) - len(good)
+            if not good:
+                continue
+            err = eagle.trash_items(lib, [x[2] for x in good])
+            if err:
+                failed += len(good)
+                if len(errs) < 3:
+                    errs.append(err)
+                continue
+            for i, path, _ in good:
+                self.con.execute("DELETE FROM images WHERE id=?", (i,))
+                self.con.execute("DELETE FROM eagle WHERE path=?", (path,))
+                ok.append((i, path))
+            explore.forget_eagle(lib, [x[2] for x in good])
+        return ok, failed, errs
 
     def _delete_files(self, ids):
-        """直接刪掉圖檔（連同同名的標籤檔 .txt）與索引。檔案早就不見的，只清索引"""
+        """直接刪掉圖檔（連同同名的標籤檔 .txt）與索引。檔案早就不見的，只清索引。
+        Eagle 的圖不直接刪：一樣交給 Eagle 丟進它的垃圾桶（Eagle 的 API 沒有永久刪除，CoCo 也不直接動它的檔案）"""
         done = failed = 0
         errs = []
         gone_paths, gone_ids = [], []
+        eagle_rows = []
         for i in ids:
             r = self._row(i)
             if not r:
                 failed += 1
                 continue
             src = Path(r["path"])
+            if eagle.library_of(src):
+                eagle_rows.append((i, r))
+                continue
             existed = src.exists()
             try:
                 if existed:
@@ -1296,13 +1543,47 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:                      # 圖已經刪了，標籤檔刪不掉只說一聲
                 if len(errs) < 3:
                     errs.append(f"{txt.name}: {str(e)[:70]}")
+        eagle_done = []
+        if eagle_rows:
+            eagle_done, f, e = self._eagle_trash(eagle_rows)
+            done += len(eagle_done)
+            failed += f
+            errs = (errs + e)[:3]
+            gone_ids += [i for i, _ in eagle_done]
+            gone_paths += [p for _, p in eagle_done]
         self.con.commit()
         cleaned = usage.forget(gone_paths, gone_ids) if gone_paths else None
-        return {"ok": True, "mode": "delete", "done": done, "failed": failed, "errors": errs,
-                **({"cleaned": cleaned} if cleaned else {})}
+        return {"ok": True, "mode": "delete", "done": done, "failed": failed, "errors": errs, "gone": gone_ids,
+                **({"eagle": len(eagle_done)} if eagle_done else {}), **({"cleaned": cleaned} if cleaned else {})}
+
+    def _mcp_post(self):
+        """AI 助理（MCP，server/mcp.py）：只認 AI 專用的通行碼；頁面的通行碼在這裡不算數，頁面的 API 也不認 AI 的通行碼"""
+        if not mcp.authorized(self.headers):
+            self._discard_small_request_body()
+            return self._json({"error": "forbidden"}, 403)
+        if (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
+            self._discard_small_request_body()
+            return self._json({"error": tr("srv.h.badContentType")}, 415)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return self._json({"error": tr("srv.h.badLength")}, 400)
+        if n < 0 or n > mcp.MAX_BODY:
+            self._discard_small_request_body()        # 讀掉再回，Windows 才不會送 RST（對方收不到 413）
+            return self._json({"error": tr("srv.h.tooLarge")}, 413)
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._json({"error": tr("srv.h.badJson")}, 400)
+        if not isinstance(data, dict):
+            return self._json({"error": tr("srv.h.jsonNotObject")}, 400)
+        code, out = mcp.handle(self, urlparse(self.path).path[len(mcp.PREFIX):], data)
+        self._json(out, code)
 
     def do_POST(self):
         i18n.set_lang(self.headers.get("X-CoCo-Lang"))
+        if urlparse(self.path).path.startswith(mcp.PREFIX):
+            return self._mcp_post()
         if not self._post_authorized():
             self._discard_small_request_body()
             return self._json({"error": "forbidden"}, 403)
@@ -1316,7 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
             return self._json({"error": tr("srv.h.badLength")}, 400)
-        limit = EDIT_REQUEST_BODY if urlparse(self.path).path.startswith("/api/edit/") else MAX_REQUEST_BODY
+        limit = EDIT_REQUEST_BODY if urlparse(self.path).path.startswith(("/api/edit/", "/api/import/")) else MAX_REQUEST_BODY
         if n < 0 or n > limit:
             return self._json({"error": tr("srv.h.tooLarge")}, 413)
         try:
@@ -1362,6 +1643,38 @@ class Handler(BaseHTTPRequestHandler):
             with DB_WRITE_LOCK:
                 self._json(kra.import_kra(self.con, data))
 
+        elif u.path == "/api/import/image":
+            # 精修、輸出的「從電腦開啟…」：圖的內容複製一份進圖庫（server/imports.py），之後跟圖庫的圖一樣用 id 開
+            with DB_WRITE_LOCK:
+                self._json(imports.import_image(self.con, data))
+
+        elif u.path == "/api/import/read":
+            # 讀取圖片（server/readimg.py，使用者 2026-11-30）：電腦裡的圖暫存一份、不存進圖庫，回傳圖片內的參數。
+            # 放在 /api/import/ 底下：大圖的請求上限跟「從電腦開啟」一樣
+            got = readimg.store(data.get("data"))
+            if "error" in got:
+                return self._json(got, 400)
+            self._json({"key": got["key"], "meta": readimg.meta(got["path"])})
+
+        elif u.path == "/api/readimg/analyze":
+            # 用打標台的模型分析一張：key＝上面暫存的、id＝圖庫的圖
+            mode = data.get("mode")
+            if mode not in readimg.MODES:
+                return self._json({"error": tr("srv.ri.badMode")}, 400)
+            if data.get("key") is not None:
+                path = readimg.find(data.get("key"))
+                if not path:
+                    return self._json({"error": tr("srv.ri.gone")}, 404)
+            else:
+                try:
+                    r = self._row(int(data.get("id")))
+                except (TypeError, ValueError):
+                    r = None
+                if not r or not Path(r["path"]).is_file():
+                    return self._json({"error": tr("srv.imgNotFound")}, 404)
+                path = r["path"]
+            self._json(readimg.analyze(path, mode, WORKER.ask_tag, WORKER.ask_caption, str(data.get("tags") or "")[:20000]))
+
         elif u.path == "/api/edit/discard":
             self._json({"ok": edit.discard(str(data.get("id") or ""))})
 
@@ -1374,6 +1687,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(ids, list):
                 return self._json({"error": tr("srv.badFormat")})
             self._json({"items": usage.image_uses(self.con, ids)})
+
+        elif u.path == "/api/ailog/undo":
+            # AI 整理紀錄的「復原」：AI 助理的連線關著也能復原
+            try:
+                self._json({"ok": True, **mcporg.undo(self, str(data.get("id") or ""))})
+            except ValueError as e:
+                self._json({"error": str(e)})
 
         elif u.path == "/api/trash":
             # 回收桶：還原（沒有紀錄的放到 dest）、永久刪除、清空
@@ -1391,8 +1711,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": tr("srv.badAction")})
 
         elif u.path == "/api/gen/tokens":
-            # 開著品質標籤時，數的是實際會送出的（含自動加上的）
-            text, neg = data.get("prompt", ""), data.get("negative", "")
+            # 開著品質標籤時，數的是實際會送出的（含自動加上的）；註解跟生成時一樣先拿掉
+            text, neg = strip_comments(data.get("prompt", "")), strip_comments(data.get("negative", ""))
             if data.get("preset"):
                 model = SET.load().get("MODEL") or ""
                 text, neg, _ = presets.apply(text, neg, presets.resolve(model, model_arch(model)))
@@ -1479,6 +1799,19 @@ class Handler(BaseHTTPRequestHandler):
             targets = data.get("targets")
             self._json(dataset.trash(data.get("dir"), targets if isinstance(targets, list) else []))
 
+        elif u.path == "/api/dataset/transfer":
+            # 02 打標選的圖搬移／複製到另一個資料集（.txt 與備份一起）。搬走的圖圖庫裡也有的話，索引跟著改
+            targets = data.get("targets")
+            busy = [dataset.job_state().get("dir")] if dataset.job_state().get("running") else []
+            got = dataset.transfer(data.get("dir"), targets[:5000] if isinstance(targets, list) else [],
+                                   data.get("dest"), str(data.get("mode") or ""), busy + train.datasets_in_use())
+            self._follow_moves(got.pop("moved", None) or {})
+            self._json(got)
+
+        elif u.path == "/api/dataset/open_folder":
+            # 01 資料集卡片的「打開資料夾」：用檔案總管打開（只開清單裡的資料集）
+            self._json(dataset.open_folder(data.get("dir"), open_folder))
+
         elif u.path == "/api/dataset/from_gallery":
             ids = data.get("ids")
             try:
@@ -1558,6 +1891,16 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/refine/batch":
             self._json(self.refine_batch(data))
 
+        elif u.path == "/api/refine/canvas":
+            # 精修的「手稿」：照選的大小與底色開一張空白畫布（server/sketch.py），存進圖庫的 imports
+            with DB_WRITE_LOCK:
+                self._json(sketch.canvas(self.con, data))
+
+        elif u.path == "/api/refine/sketch":
+            # 精修的「手稿」按生成時：塗的顏色蓋在底圖上，存成一張圖（之後拿它 img2img）
+            with DB_WRITE_LOCK:
+                self._json(sketch.bake(self.con, data))
+
         elif u.path == "/api/gen/cancel":
             self._json({"ok": True, "dropped": WORKER.cancel()})
 
@@ -1598,6 +1941,32 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/mytags/ignore":
             names = data.get("names")
             self._json(usertags.ignore(names if isinstance(names, list) else [], bool(data.get("undo"))))
+        elif u.path == "/api/mytags/cat":
+            # 自訂分類：新增／改名（save）、刪除、往前往後（move）、放進一串標籤（add）、拿掉（remove）、加回起始分類（starter）
+            op, cid = str(data.get("op") or "save"), data.get("id")
+            try:
+                if op == "save":
+                    self._json(usertags.save_cat(data))
+                elif op == "delete":
+                    self._json(usertags.delete_cat(int(cid)))
+                elif op == "move":
+                    self._json(usertags.move_cat(int(cid), int(data.get("step") or 1)))
+                elif op == "add":
+                    names = data.get("names")
+                    self._json(usertags.add_items(int(cid), str(data.get("text") or "")[:usertags.MAX_TEXT * 10],
+                                                  [str(n) for n in names][:usertags.MAX_ITEMS] if isinstance(names, list) else None))
+                elif op == "remove":
+                    names = data.get("names")
+                    self._json(usertags.remove_items(int(cid), names if isinstance(names, list) else []))
+                elif op == "starter":
+                    self._json(usertags.add_starters())
+                else:
+                    self._json({"error": tr("srv.badAction")})
+            except (TypeError, ValueError):
+                self._json({"error": tr("srv.ut.catNotFound")})
+        elif u.path == "/api/mytags/random":
+            # 生成台提示詞的「隨機」：照勾的分類各抽幾個（web/js/randprompt.js）
+            self._json(usertags.draw(data))
 
         elif u.path == "/api/expand":
             try:
@@ -1666,12 +2035,85 @@ class Handler(BaseHTTPRequestHandler):
             name = str(data.get("name") or "").strip()
             if kind not in KINDS or not name:
                 return self._json({"error": tr("srv.h.needKindName")}, 400)
-            trig = data.get("triggers")
-            meta = assets.update_note(kind, name, fav=data.get("fav"), note=data.get("note"),
-                                      touch=bool(data.get("touch")),
-                                      triggers=trig if isinstance(trig, list) else None,
-                                      reset_triggers=bool(data.get("resetTriggers")))
-            self._json({"ok": True, "meta": meta})
+            trig, tags = data.get("triggers"), data.get("tags")
+            try:
+                meta = assets.update_note(kind, name, fav=data.get("fav"), note=data.get("note"),
+                                          touch=bool(data.get("touch")),
+                                          triggers=trig if isinstance(trig, list) else None,
+                                          reset_triggers=bool(data.get("resetTriggers")),
+                                          tags=tags if isinstance(tags, list) else None,
+                                          **({"weight": data.get("weight")} if "weight" in data and kind == "lora" else {}))
+            except (TypeError, ValueError):
+                return self._json({"error": tr("srv.assets.badWeight", lo=assets.WEIGHT_MIN, hi=assets.WEIGHT_MAX)}, 400)
+            self._json({"ok": True, "meta": meta, **({"allTags": assets.all_tags()} if isinstance(tags, list) else {})})
+
+        elif u.path == "/api/civitai/key":
+            # Civitai 的 API 金鑰（使用者自己貼的；空的＝移除）。只回有沒有，金鑰不送回網頁
+            try:
+                self._json({"ok": True, "set": civitai.set_key(data.get("key"))})
+            except ValueError:
+                self._json({"error": tr("srv.civitai.keyFormat")}, 400)
+            except OSError as e:
+                self._json({"error": str(e)})
+
+        elif u.path in ("/api/assets/civitai", "/api/assets/civitai/batch", "/api/assets/civitai/stop"):
+            # 到 Civitai 查詢（docs/ASSETS_PLAN.md 的 F2；使用者 2026-11-28：按了才查、用自己的金鑰）。只送檔案的 SHA256。
+            # 一個：path 只收資源庫清單裡有的；batch：start 沒給＝先回要查幾個，給了才在背景查
+            if u.path.endswith("stop"):
+                civitai.stop()
+                return self._json({"ok": True, **civitai.status()})
+            kind = data.get("kind", "")
+            if kind not in civitai.KINDS:
+                return self._json({"error": tr("srv.badKind", kinds=" / ".join(civitai.KINDS))}, 400)
+            if u.path.endswith("batch"):
+                todo = civitai.pending(kind)
+                if not data.get("start"):
+                    return self._json({"pending": len(todo), "key": civitai.has_key()})
+                if not civitai.has_key():
+                    return self._json({"error": tr("srv.civitai.noKey")})
+                if not civitai.start_batch(kind, todo):
+                    return self._json({"error": tr("srv.civitai.running")})
+                return self._json({"ok": True, **civitai.status()})
+            want = _real(str(data.get("path") or ""))
+            hit = next((it for it in res_scan(kind) if _real(it["path"]) == want), None)
+            if not hit:
+                return self._json({"error": tr("srv.notFound")}, 404)
+            try:
+                e = civitai.lookup(kind, hit["path"], hit["name"])
+            except civitai.CivitaiError as err:
+                return self._json({"error": str(err)})
+            self._json({"ok": True, "found": e["found"], "at": e["at"], "civitai": e.get("info")})
+
+        elif u.path == "/api/assets/tag":
+            # 自訂標籤改名或刪掉（to 是空的）：每個資源上的這個標籤一起改
+            old = str(data.get("from") or "").strip()
+            if not old:
+                return self._json({"error": tr("srv.assets.noTag")}, 400)
+            n = assets.rename_tag(old, str(data.get("to") or ""))
+            self._json({"ok": True, "changed": n, "allTags": assets.all_tags()})
+
+        elif u.path in ("/api/assets/dupes", "/api/assets/trash", "/api/assets/reveal"):
+            # 重複的檔案（docs/ASSETS_PLAN.md 的 D）：找、丟進資源回收筒（每組至少留一個、生成台正在用的不丟）、在資料夾中顯示。
+            # 路徑只收資源庫清單裡有的（不收任意路徑）
+            kind = data.get("kind", "")
+            if kind not in KINDS:
+                return self._json({"error": tr("srv.badKind", kinds=" / ".join(KINDS))}, 400)
+            if u.path.endswith("dupes"):
+                return self._json(assets.duplicates(self.con, kind))
+            if u.path.endswith("reveal"):
+                want = _real(str(data.get("path") or ""))
+                hit = next((it["path"] for it in res_scan(kind) if _real(it["path"]) == want), None)
+                if not hit:
+                    return self._json({"error": tr("srv.notFound")}, 404)
+                reveal(hit)
+                return self._json({"ok": True})
+            paths = data.get("paths")
+            if not isinstance(paths, list):
+                return self._json({"error": tr("srv.assets.noPaths")}, 400)
+            try:
+                self._json({"ok": True, **assets.trash_duplicates(self.con, kind, [str(x) for x in paths])})
+            except OSError as e:
+                self._json({"error": str(e)})
 
         elif u.path == "/api/refine/detect":
             # 修臉的找臉：底圖用圖庫的 id 指定；偵測模型用檔名挑（沒給就用最好的那個）
@@ -1718,6 +2160,9 @@ class Handler(BaseHTTPRequestHandler):
 
         elif u.path == "/api/controlnet/preview":
             self._json(self.controlnet_preview(data))
+
+        elif u.path == "/api/controlnet/savemap":
+            self._json(self.controlnet_savemap(data))
 
         elif u.path == "/api/rembg/download":
             self._json(rembg.start_download(str(data.get("key") or "")))
@@ -1890,6 +2335,19 @@ class Handler(BaseHTTPRequestHandler):
                                      [(r, i) for i in ids])
                 self.con.commit()
             self._json({"ok": True, "count": len(ids)})
+
+        elif u.path == "/api/nsfw/set":
+            # 手動設分級：level 0／1／2，null＝改回自動判斷
+            lv = data.get("level")
+            try:
+                n = nsfw.set_level(self.con, data.get("ids") or [], None if lv is None else int(lv))
+            except (TypeError, ValueError) as e:
+                return self._json({"error": str(e)})
+            self._json({"ok": True, "count": n})
+
+        elif u.path == "/api/nsfw/run":
+            # 圖庫「⋯」的「立刻分級」（使用者要求 2026-11-25）：不等下一個小時，馬上在背景判斷
+            self._json({"ok": True, **nsfw.run_now(self.con)})
 
         elif u.path == "/api/rate":
             with DB_WRITE_LOCK:

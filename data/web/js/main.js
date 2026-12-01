@@ -13,9 +13,9 @@ import {get, post} from "./api.js";
 import {assetsPage, initAssets, openAssets, refreshAssets, resetAssetsFrame} from "./assets.js";
 import {openSetup} from "./setup.js";
 import {compareScreen, initCompare, openCup, showCompare} from "./compare.js";
-import {initRecipes, markModified, recipeButton, recipePills} from "./recipes.js";
+import {initRecipes, markModified, recipeButton} from "./recipes.js";
 import {recombineScreen, resetWinners, showRecombine} from "./recombine.js";
-import {$, h, stem} from "./dom.js";
+import {$, EYE, h, icon, stem} from "./dom.js";
 import {PASSIVE, initGenerate, railCard, syncSettings} from "./generate.js";
 import {LANGS, initI18n, t, translate} from "./i18n.js";
 import {ARCH_LABEL} from "./options.js";
@@ -36,9 +36,14 @@ import {initRefineBatch} from "./refinebatch.js";
 import {INSTALL, litePreview, loadInstall, previewOnly} from "./install.js";
 import {MULTI_MODES, assetsWindowOpen, multiEnabled, on, openWindow, send} from "./sync.js";
 import {openSyntax} from "./syntax.js";
+import {openRandom} from "./randprompt.js";
+import {openReadImage} from "./readimg.js";
+import {tagView} from "./taglib.js";
 import {DEFAULT_THEME, THEMES, applyTheme, swatches} from "./theme.js";
 import {initViewer, openViewer} from "./viewer.js";
+import {initNsfw, nsfwMode, onNsfw, revealAll, setRevealAll} from "./nsfw.js";
 import {Wall} from "./wall.js";
+import {checkUpdate, updateNotice} from "./update.js";
 
 const ui = {lang: "", theme: DEFAULT_THEME, mode: "dark", scale: 1, multiwin: "auto"};
 // 資源庫的獨立視窗：網址 #assets 或 #assets-lora 這種
@@ -100,12 +105,18 @@ function bar() {
     h("div.logo", {}, h("b", {text: "CoCo"}), h("i"), h("span", {text: "STUDIO"})),
     spaces,
     h("span.sp"), center, h("span.sp"),
+    updateNotice(ui),
+    // 模型與生成引擎合成一格（使用者要求 2026-11-25：視窗窄時頂端列放不下，這兩格最佔位置）：
+    // 點的顏色是生成引擎（亮＝已啟動），字是目前的模型；滑過看完整的模型名稱與引擎狀態
     h("div.stat", {id: "stModel"}, h("span.dot"), h("b", {"data-i18n": "status.noModel"})),
-    h("div.stat", {id: "stEngine"}, h("span.dot"), h("span", {"data-i18n": "status.engineOff"})),
     multiEnabled(ui.multiwin)
       ? h("button.round", {id: "btnPop", type: "button", "data-i18n-aria": "nav.popout", "data-i18n-title": "nav.popout",
                            "aria-haspopup": "dialog", "aria-expanded": "false",
                            on: {click: e => openPop("popWin", e.currentTarget, popMenu)}}, "⧉") : null,
+    // 暫時不模糊（使用者要求 2026-11-25）：開了 NSFW 模糊才有，按一下整頁的模糊圖都顯示、再按恢復；每一頁都看得到
+    h("button.round", {id: "btnNsfw", type: "button", hidden: nsfwMode() === "off", "aria-pressed": String(revealAll()),
+                       "data-i18n-aria": "nsfw.showAll", "data-i18n-title": "nsfw.showAllHint",
+                       on: {click: () => setRevealAll(!revealAll())}}, icon(EYE, 16)),
     h("button.round", {id: "btnSetup", type: "button", "data-i18n-aria": "set.title", "data-i18n-title": "set.title",
                        "aria-haspopup": "dialog", on: {click: () => openSetup(setupSaved)}}, "⚙"),
     h("button.round", {id: "btnSettings", type: "button", "data-i18n-aria": "settings.open",
@@ -131,18 +142,16 @@ async function refreshStatus() {
     syncSettings(s);                                  // 別的分頁換了模型，這邊也要跟上
     const model = stem(s.MODEL);
     const m = $("stModel");
-    m.querySelector(".dot").classList.toggle("on", !!model);
     const mb = m.querySelector("b");
     const arch = ARCH_LABEL[s.MODEL_ARCH] || s.MODEL_ARCH;
     if (model) { mb.removeAttribute("data-i18n"); mb.textContent = arch ? `${model} · ${arch}` : model; }
-    const e = $("stEngine");
-    // 輕量安裝沒有生成引擎：子行程只拿來數 token，說「已啟動」會讓人以為可以生成
-    e.querySelector(".dot").classList.toggle("on", !!g.alive && !INSTALL.lite);
-    e.querySelector("span:last-child").dataset.i18n = INSTALL.lite ? "set.install.lite" : g.alive ? "status.engineOn" : "status.engineOff";
-    translate(e);
-    // 頂端列排不下時這兩格會用「…」收尾：滑過時看完整的
-    m.title = mb.textContent;
-    e.title = e.textContent.trim();
+    // 點是生成引擎。輕量安裝沒有生成引擎：子行程只拿來數 token，說「已啟動」會讓人以為可以生成
+    m.querySelector(".dot").classList.toggle("on", !!g.alive && !INSTALL.lite);
+    const engine = t(INSTALL.lite ? "set.install.lite" : g.alive ? "status.engineOn" : "status.engineOff");
+    // 頂端列排不下時模型名稱會用「…」收尾：滑過看完整的，連同引擎狀態
+    m.title = `${mb.textContent}\n${engine}`;
+    m.setAttribute("aria-label", `${mb.textContent}，${engine}`);
+    fitBar();                                         // 模型名稱、有新版的提示出現：再看一次放不放得下
   } catch { /* 狀態列失敗不影響其他部分 */ }
 }
 
@@ -220,11 +229,22 @@ async function change(patch, remote = false) {
 const GF = new Filters({id: "gen", keepNew: true, menu: true, build: studioMenu});
 const GEN_KINDS = [["model", "lib.model"], ["lora", "lib.lora"], ["folder", "lib.folder"], ["rating", "lib.rating"]];
 function studioMenu(F) {
+  // 分級：設定開了模糊才有（使用者要求 2026-11-25）
+  const kinds = nsfwMode() !== "off" ? [...GEN_KINDS, ["nsfw", "lib.nsfw"]] : GEN_KINDS;
   return [
     h("div.hd", {}, h("h3.title", {"data-i18n": "lib.filters"}), F.clearButton()),
     h("div.search", {role: "search"}, F.searchInput("genSearch")),
-    h("div.fgrid", {}, GEN_KINDS.flatMap(([kind, label]) => [h("span.lbl", {"data-i18n": label}), F.dropChip(kind, label, true)]))];
+    h("div.fgrid", {}, kinds.flatMap(([kind, label]) => [h("span.lbl", {"data-i18n": label}), F.dropChip(kind, label, true)]))];
 }
+// 關掉模糊時，分級的篩選一起清掉（篩選裡已經看不到這一項）
+onNsfw(st => { if (st.mode === "off" && GF.f.nsfw.length) GF.set({nsfw: []}); });
+// 頂端列的「暫時不模糊」：關掉模糊時拿掉，按了之後換狀態
+onNsfw(() => {
+  const b = $("btnNsfw");
+  if (!b) return;
+  b.hidden = nsfwMode() === "off";
+  b.setAttribute("aria-pressed", String(revealAll()));
+});
 
 // 篩選清單（模型、LoRA、資料夾）跟圖庫空間共用；還沒有或圖庫變過就先抓好，打開篩選時就有
 function studioFilters() {
@@ -245,16 +265,22 @@ function studioWallCard() {
     h("div.tray", {id: "tray", hidden: true, role: "region", "data-i18n-aria": "lib.trayAria"}));
 }
 
-// 設定存好了：掃描資料夾改了就重新載入兩道圖牆
+// 設定存好了：掃描資料夾或 Eagle 檔案庫改了就重新載入兩道圖牆
 // uiPatch：設定視窗裡改的介面偏好（生成後送去比較）；別的視窗也跟著換
 function setupSaved(keys, d, uiPatch) {
   if (uiPatch) { Object.assign(ui, uiPatch); send("ui", {patch: uiPatch}); }
-  if (keys.includes("SCAN_DIRS")) { studioWall.reset(); refreshLibrary(); }
+  if (keys.includes("SCAN_DIRS") || keys.includes("SCAN_EAGLE")) { studioWall.reset(); refreshLibrary(); }
   // 生成台用不到、別處讀的開關（直接刪除、看大圖的 LoRA 選項）：存好馬上更新，不用等輪詢
   if (keys.some(k => PASSIVE.includes(k)) && d?.settings) syncSettings(d.settings);
   if (keys.includes("HARD_DELETE")) refreshTray();
   // 參考圖來源改了：探索的索引跟著更新（只算新加的）
   if (keys.includes("REF_SOURCES")) post("/api/explore/index", {}).catch(() => { /* 進探索頁時也會更新 */ });
+  if (keys.includes("UPDATE_CHECK")) checkUpdate().then(showUpdate);
+}
+
+// 查完新版本：換掉頂端列的佔位（頂端列重畫時 bar() 照目前的結果畫）
+function showUpdate() {
+  $("stUpdate")?.replaceWith(updateNotice(ui));
 }
 
 function newImages() {
@@ -285,8 +311,27 @@ function fitFlow() {
     else a.removeAttribute("title");
   }
 }
+// 頂端列整列放不下（視窗窄、介面放大）：先縮步驟列（fitFlow），還不夠就一級一級收（使用者 2026-11-25 決定修：
+// 工作室頁在約 1025 像素寬時 ⚙、◐ 被擠出畫面右邊）。1：間距變小、logo 只留 CoCo；2：logo 拿掉、圓鈕變小、
+// 模型那格只留點（滑過看模型與引擎）；還是不夠才換行（寧可兩行，也不要按鈕跑到畫面外）
+function fitBar() {
+  const bar = document.querySelector(".bar");
+  if (!bar) return;
+  bar.removeAttribute("data-tight");
+  fitFlow();
+  for (const lv of ["1", "2", "wrap"]) {
+    if (bar.scrollWidth <= bar.clientWidth + 1) break;
+    bar.dataset.tight = lv;
+    if (lv !== "wrap") fitFlow();      // 換行之後步驟列自己一行放得下全名，但那樣會多出第三行：照樣只顯示編號
+  }
+  // 模型名稱被擠到剩不到兩三個字（只看得到半個字）：乾脆只留點，滑過看
+  const m = $("stModel"), mb = m?.querySelector("b");
+  if (!mb) return;
+  m.removeAttribute("data-dot");
+  if (mb.clientWidth < 36) m.setAttribute("data-dot", "");
+}
 let fitRaf = 0;
-addEventListener("resize", () => { cancelAnimationFrame(fitRaf); fitRaf = requestAnimationFrame(fitFlow); });
+addEventListener("resize", () => { cancelAnimationFrame(fitRaf); fitRaf = requestAnimationFrame(fitBar); });
 
 // ── 組起來 ─────────────────────────────────────────
 // 換頁前記下兩道牆捲到哪（畫面整個重建，負責捲動的卡片會換新的）
@@ -323,7 +368,7 @@ function render() {
     main,
     settingsPanel()));
   translate(app);
-  fitFlow();
+  fitBar();
   if (space === "library") { afterRender(); showLibrary(); libWall?.restoreScroll(); }
   else if (space === "train") { if (step === "train") showTrain(); else if (step === "datasets") showDatasets(); else showDataset(); }
   else if (step === "explore") showExplore();
@@ -395,6 +440,7 @@ document.addEventListener("click", e => {
   GF.wall = studioWall;
   libWall = initLibrary(ui);
   initViewer(ui);
+  initNsfw();                  // NSFW 圖片模糊顯示：整頁的圖庫圖片照分級模糊（nsfw.js）
   initRefine(ui);
   initEditor(ui);
   initBatch(ui);
@@ -409,7 +455,10 @@ document.addEventListener("click", e => {
   await initGenerate({newImages, progress: (st, s) => { studioWall.setDev(st, s); refineProgress(st); }, openAssets: showAssets,
                       openCup,
                       onRemote: remoteChanged,
-                      recipeButton, recipePills, onChange: markModified, openSyntax, ui,
+                      recipeButton, onChange: markModified, openSyntax, ui,
+                      // 提示詞的「隨機」；「編輯分類」開資源庫的標籤 → 分類
+                      openRandom: () => openRandom(ui, () => { tagView("cats"); showAssets("tags"); }),
+                      openReadImage: () => openReadImage(),
                       openFile: name => {
                         const it = studioWall.items.find(i => i.filename === name);
                         if (it) openViewer(studioWall, it.id);
@@ -418,5 +467,6 @@ document.addEventListener("click", e => {
   render();
   studioWall.loadMore();
   setInterval(refreshStatus, 5000);
+  checkUpdate().then(showUpdate);
   if (location.hash === "#settings") toggleSettings();   // 可以直接用連結打開設定
 })();

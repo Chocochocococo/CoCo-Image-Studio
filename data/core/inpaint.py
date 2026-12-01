@@ -21,6 +21,9 @@ inpaint.py —— 局部重繪（ROADMAP C+.1）
 
 塗色（sketch，A1111 的 Inpaint sketch）：精修頁在圖上塗的顏色先蓋在底圖上當起點，
   例如把衣服塗紅再重畫。只在遮罩裡有用；搭配先抹掉時，塗了顏色的地方不抹
+
+用指示修圖也可以只改塗到的地方（plan_edit）：裁出來的那塊同時是修圖的條件圖與起點，
+  從純雜訊畫、每一步把範圍外換回原圖，再貼回（同上兩層保護）
 """
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps
@@ -76,6 +79,58 @@ def plan(size, soft, area="whole", padding=MASK_PADDING, target_px=TARGET_PX, ma
     bw, bh = x1 - x0, y1 - y0
     scale = min(max_up, (target_px / (bw * bh)) ** 0.5)
     return {"box": (x0, y0, x1, y1), "work": (_snap(bw * scale), _snap(bh * scale))}
+
+
+# 只改塗到的地方時，範圍最扁到這樣：細長的一筆也拿得到上下文（不然會裁成 16:1 的一條），
+# Kontext 的官方解析度最扁 2.33:1，klein 的官方管線超過 8:1 直接拒絕
+EDIT_MAX_RATIO = 2.5
+
+
+def _place(k0, k1, want, limit):
+    """在 [0, limit) 裡放一段 want 長的範圍：以 [k0, k1) 的中間為準，碰到邊就往另一邊移，一定包住 [k0, k1)"""
+    want = max(k1 - k0, min(limit, int(round(want))))
+    a = max(0, min(int(round((k0 + k1 - want) / 2)), limit - want))
+    return a, a + want
+
+
+def plan_edit(size, soft, fit, padding=MASK_PADDING, context_px=TARGET_PX, max_ratio=EDIT_MAX_RATIO):
+    """用指示修圖只改塗到的地方：裁哪一塊、畫多大。回傳跟 plan 一樣的 {box, work}；遮罩是空的回 None
+
+    跟局部重繪的 masked 不同的地方：
+      - 範圍至少拿 context_px 個原圖像素（圖本來就不大時差不多是整張）。指示常要看周圍才知道指的是什麼
+        （「左邊那個人的衣服」），修圖模型也是在約 100 萬像素上訓練的，小地方不另外放大
+      - 工作大小由模型決定：fit(寬/高) → (w, h)，跟模型縮放條件圖的結果一樣大，
+        裁出來的那塊當條件圖時不會再被縮放，條件圖與畫的這張一格對一格（各模組的 edit_work）
+      - 範圍跟工作大小同比例（裁出來不變形）：照比例算寬高、以遮罩為中心放，碰到圖的邊就往另一邊移；
+        圖不夠寬（或高）時縮另一邊，但一定包住遮罩加留白。比例最扁 max_ratio
+    只有遮罩本身頂到圖的邊、又比工作大小的比例還扁時，才留下一點變形（縮放時吸收）"""
+    bbox = soft.getbbox()
+    if not bbox:
+        return None
+    W, H = size
+    k0x, k0y = max(0, bbox[0] - padding), max(0, bbox[1] - padding)
+    k1x, k1y = min(W, bbox[2] + padding), min(H, bbox[3] + padding)
+    kw, kh = k1x - k0x, k1y - k0y
+    need = min(context_px, W * H)
+    # 想要的比例：遮罩外框照比例放大到 need（碰到圖的邊就換另一邊補），夾在 max_ratio 以內
+    s = max(1.0, (need / (kw * kh)) ** 0.5)
+    nw, nh = kw * s, kh * s
+    if nw > W:
+        nw, nh = W, max(kh, need / W)
+    if nh > H:
+        nw, nh = max(kw, need / H), H
+    w, h = fit(min(max_ratio, max(1 / max_ratio, nw / nh)))
+    rt = w / h
+    # 照工作大小的比例算範圍：包住遮罩加留白、面積至少 need；圖放不下就頂到邊、另一邊照比例縮
+    bw = max(kw, kh * rt, (need * rt) ** 0.5)
+    bh = bw / rt
+    if bw > W:
+        bw, bh = W, W / rt
+    if bh > H:
+        bw, bh = H * rt, H
+    x0, x1 = _place(k0x, k1x, min(W, max(bw, kw)), W)
+    y0, y1 = _place(k0y, k1y, min(H, max(bh, kh)), H)
+    return {"box": (x0, y0, x1, y1), "work": (w, h)}
 
 
 def crop_inputs(full, soft, p):

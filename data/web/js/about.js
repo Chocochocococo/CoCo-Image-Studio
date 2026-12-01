@@ -4,6 +4,7 @@
 // 空字串＝還沒有，不顯示
 
 import {h} from "./dom.js";
+import {updateLine} from "./update.js";
 
 export const LINKS = {
   site: "https://studio.cocos-homes.com",                     // 官網與使用手冊（2026-10-18 起）
@@ -23,6 +24,7 @@ export function aboutBody() {
   return [
     h("section.ssec", {},
       h("h3", {}, "CoCo Image Studio", ver ? h("span.aboutver", {text: `v${ver}`}) : null),
+      updateLine(),
       h("p.aboutp", {"data-i18n": "about.intro"}),
       links.length ? h("div.aboutlinks", {}, links.map(([k, key]) => out(LINKS[k], "pill", key))) : null),
     h("section.ssec", {},

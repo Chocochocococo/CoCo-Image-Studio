@@ -146,6 +146,12 @@ export function lockSize(w0, h0, which, v) {
   return which === "w" ? {w: n, h: Math.max(1, Math.round(n * h0 / w0))} : {w: Math.max(1, Math.round(n * w0 / h0)), h: n};
 }
 
+// 外面來的圖放進畫布：置中，比畫布大就等比例縮到放得下（不會放大）
+export function fitCenter(iw, ih, W, H) {
+  const s = Math.min(1, W / iw, H / ih);
+  return {x: (W - iw * s) / 2, y: (H - ih * s) / 2, s};
+}
+
 // ── 選取範圍、變形（第 3 輪）──
 // 遮罩（RGBA，看透明度）裡有東西的範圍 {x, y, w, h}；min 以上才算（選取範圍用 1，輸出內容的範圍也是 1）。全空回 null
 export function alphaBox(data, w, h, min = 1) {

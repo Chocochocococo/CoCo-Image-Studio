@@ -6,7 +6,7 @@
 
 import {get, post} from "./api.js";
 import {xyExportLayout, xyLayout} from "./cmpaxes.js";
-import {advance, alive, back, canAdvance, finish, restart, roundOf, route} from "./cup.js";
+import {advance, alive, back, canAdvance, finish, restart, roundOf, route, shown} from "./cup.js";
 import {$, canvasScale, h, seqLabel, stem} from "./dom.js";
 import {lang, t, translate} from "./i18n.js";
 import {saveFromImagePop} from "./recipes.js";
@@ -428,8 +428,13 @@ function drawMain() {
     translate(main);
     return;
   }
-  const d = diffs(s.items.filter(it => !it.missing));
-  C.view = s.items.length < 2 && viewOf(s) === "slider" ? "side" : viewOf(s);
+  // 只看晉級或勝出：並排、格狀、滑桿、差異表、看大圖、匯出都只用篩過的（C.shown）；淘汰賽本身不篩
+  const want = viewOf(s);
+  const sh = shown(s, want === "cup" ? "all" : pref("cmpshow", "all"));
+  const list = sh.items;
+  C.view = list.length < 2 && want === "slider" ? "side" : want;
+  C.shown = list;
+  const d = diffs(list.filter(it => !it.missing));
   // 名稱：點標題直接改
   const nameIn = h("input.cname", {type: "text", value: s.name, "data-i18n-placeholder": "cmp.untitled", "data-i18n-aria": "cmp.name",
                                    "data-i18n-title": "cmp.renameHint",
@@ -468,8 +473,9 @@ function drawMain() {
       h("span.sp"),
       h("div.seg", {role: "group"}, ["side", "grid", "slider", "cup"].map(v => h("button", {
         type: "button", "aria-pressed": String(C.view === v), "data-i18n": `cmp.view.${v}`,
-        disabled: v === "slider" && s.items.length < 2,
+        disabled: v === "slider" && list.length < 2,
         on: {click: () => { setPref({cmpview: v}); drawMain(); }}}))),
+      showSeg(s, sh),
       C.view !== "slider" && C.view !== "cup" ? loupe : null,
       h("button.pill.primary", {type: "button", "data-i18n": "cmp.export", disabled: !s.items.some(it => !it.missing),
                                 on: {click: e => exportImage(e.currentTarget)}}),
@@ -478,20 +484,30 @@ function drawMain() {
     s.items.length > MANY ? h("p.cmany", {text: t("cmp.many", {n: s.items.length, max: MANY})}) : null,
     // 有圖但全部找不到：滑桿、淘汰賽這時是空的，說一下為什麼
     s.items.length && !s.items.some(it => !it.missing) ? h("p.cmany", {"data-i18n": "cmp.allMissing"}) : null,
-    s.items.length ? (C.view === "slider" ? sliderView(s) : C.view === "grid" ? gridView(s, d)
-      : C.view === "cup" ? cupView(s) : sideView(s, d))
+    s.items.length ? (C.view === "slider" ? sliderView(s, list) : C.view === "grid" ? gridView(s, d, list)
+      : C.view === "cup" ? cupView(s) : sideView(s, d, list))
       : h("p.dim", {"data-i18n": "cmp.noItems"}),
-    s.items.length > 1 && C.view !== "cup" ? diffTable(s, d) : null].filter(Boolean));
+    list.length > 1 && C.view !== "cup" ? diffTable(s, d, list) : null].filter(Boolean));
   translate(main);
   fitName(nameIn);
 }
 
+// 只看：全部／晉級／勝出（並排、格狀、滑桿；這組還沒有晉級也沒有勝出的圖時不顯示）
+function showSeg(s, sh) {
+  if (C.view === "cup" || !(sh.n.adv || sh.n.win)) return null;
+  return h("div.seg", {role: "group", "data-i18n-aria": "cmp.show"}, ["all", "adv", "win"].map(k => h("button", {
+    type: "button", "aria-pressed": String(sh.show === k), disabled: k !== "all" && !sh.n[k],
+    title: k === "adv" && sh.n.adv ? t("cmp.show.advHint", {r: roundOf(s)}) : null,
+    on: {click: () => { setPref({cmpshow: k}); drawMain(); }}},
+    t(`cmp.show.${k}`), h("span.c.mono", {text: String(sh.n[k])}))));
+}
+
 // 並排：每張同高，底下列出「這張跟別張哪裡不一樣」
-function sideView(s, d) {
-  const ok = s.items.filter(it => !it.missing);
+function sideView(s, d, list) {
+  const ok = list.filter(it => !it.missing);
   const strip = h("div.cstrip", {});
-  s.items.forEach((it, i) => {
-    const k = ok.indexOf(it);
+  list.forEach(it => {
+    const i = s.items.indexOf(it), k = ok.indexOf(it);           // 代號照整組的順序（只看勝出時 A、C 還是 A、C）
     const im = it.img;
     const fig = it.missing ? h("div.cmiss", {text: t("cmp.missing")})
       : h("div.cpic", {},
@@ -502,35 +518,42 @@ function sideView(s, d) {
       full.onload = () => { const img = fig.querySelector("img"); if (img) img.src = full.src; };
       full.src = `/api/full?id=${im.id}&v=${encodeURIComponent(im.v)}`;
     }
-    const col = h("figure.ccol", {"data-win": it.winner ? "1" : null},
-      h("div.cframe", {}, fig,
-        h("span.clab", {text: label(i)}),
-        it.winner ? h("span.tape.win", {"data-i18n": "cmp.winner"}) : null),
+    const frame = h("div.cframe", {}, fig,
+      h("span.clab", {text: label(i)}),
+      it.winner ? h("span.tape.win", {"data-i18n": "cmp.winner"}) : null);
+    // 看大圖：點兩下圖（跟格狀、淘汰賽一樣），鍵盤是 Enter；只綁在圖上，底下的按鈕連點不會打開
+    if (!it.missing) {
+      frame.tabIndex = 0;
+      frame.addEventListener("dblclick", () => viewAt(it));
+      frame.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); viewAt(it); } });
+    }
+    const col = h("figure.ccol", {"data-win": it.winner ? "1" : null}, frame,
       h("figcaption", {},
         h("div.cchips", {}, (k >= 0 ? d.per[k] : []).map(x => h("span.cchip", {text: x}))),
-        actions(s, it, i)));
+        actions(s, it, i, list)));
     strip.append(col);
   });
   loupeOn(strip);
   return strip;
 }
 
-// 每張圖的動作：勝出、看大圖、存成 Recipe、左右移、拿掉
-function actions(s, it, i) {
+// 每張圖的動作：勝出、存成 Recipe、左右移、拿掉。
+// 看大圖不放按鈕，三種排法一律點兩下圖：按鈕容易被忽略，也會讓人以為只有按它才能放大、淘汰賽為什麼沒有（使用者 2026-11-01）
+function actions(s, it, i, list) {
+  const at = list.indexOf(it);
   return h("div.cacts", {},
     h("button.mini.tog", {type: "button", "aria-pressed": String(it.winner), "data-i18n": "cmp.winner",
                           on: {click: () => { it.winner = !it.winner; save(); drawMain(); }}}),
-    it.missing ? null : h("button.mini", {type: "button", "data-i18n": "cmp.view", on: {click: () => viewAt(it)}}),
     it.missing ? null : h("button.mini", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false",
                                           "data-i18n": "rcp.saveShort", "data-i18n-title": "rcp.saveImageHint",
                                           on: {click: e => {
                                             const btn = e.currentTarget;
                                             saveFromImagePop(btn, it.img, () => { btn.textContent = t("rcp.savedShort"); btn.disabled = true; });
                                           }}}),
-    h("button.mini", {type: "button", "data-i18n-aria": "cmp.left", "data-i18n-title": "cmp.left", disabled: i === 0,
-                      on: {click: () => move(i, -1)}}, "←"),
-    h("button.mini", {type: "button", "data-i18n-aria": "cmp.right", "data-i18n-title": "cmp.right", disabled: i === s.items.length - 1,
-                      on: {click: () => move(i, 1)}}, "→"),
+    h("button.mini", {type: "button", "data-i18n-aria": "cmp.left", "data-i18n-title": "cmp.left", disabled: at <= 0,
+                      on: {click: () => move(it, -1, list)}}, "←"),
+    h("button.mini", {type: "button", "data-i18n-aria": "cmp.right", "data-i18n-title": "cmp.right", disabled: at === list.length - 1,
+                      on: {click: () => move(it, 1, list)}}, "→"),
     h("button.mini", {type: "button", "data-i18n": "cmp.remove", on: {click: () => { s.items.splice(i, 1); save(); drawMain(); }}}));
 }
 
@@ -564,13 +587,13 @@ function resetZoom() {
 
 // ── 格狀：多排排列。只差一兩個參數時排成 XY 對照表，差異變成表頭 ──
 // 每張底下只放最關鍵的兩個差異；游標停在圖上或點一下，下面的詳細列顯示完整差異與動作。
-function gridView(s, d) {
-  const ok = s.items.filter(it => !it.missing);
+function gridView(s, d, list) {
+  const ok = list.filter(it => !it.missing);
   const dims = dimsOf(ok);
   const lay = pref("cmpxy", true) ? xyLayout(dims, ok.length, {swap: C.swap}) : null;
   const canXy = !!xyLayout(dims, ok.length);
   const size = GRID_SIZES[pref("cmpsize", "m")] || GRID_SIZES.m;
-  if (!s.items.some(it => it.path === C.active)) C.active = s.items[0]?.path || "";
+  if (!list.some(it => it.path === C.active)) C.active = list[0]?.path || "";
   const detail = h("div.cdetail", {"aria-live": "polite"});
   const dimOf = key => dims.find(x => x.key === key);
   const head = (key, v) => `${t(dimOf(key).lab)} ${v || "—"}`;
@@ -578,7 +601,7 @@ function gridView(s, d) {
   const pick = it => {
     C.active = it.path;
     box.querySelectorAll(".gcard").forEach(x => x.setAttribute("aria-selected", String(x.dataset.path === it.path)));
-    drawDetail(s, d, detail);
+    drawDetail(s, d, detail, list);
   };
   const card = it => {
     const i = s.items.indexOf(it), k = ok.indexOf(it), im = it.img;
@@ -618,7 +641,7 @@ function gridView(s, d) {
           lay.cells[yi * cols + xi].map(n => card(ok[n])))),
       ]).flat(2));
   } else {
-    box = h("div.cgrid", {style: `--cw:${size}px`}, s.items.map(card));
+    box = h("div.cgrid", {style: `--cw:${size}px`}, list.map(card));
   }
   loupeOn(box);
   const tools = h("div.ctools", {},
@@ -631,21 +654,21 @@ function gridView(s, d) {
     h("div.seg", {role: "group", "data-i18n-aria": "cmp.size"}, Object.keys(GRID_SIZES).map(k => h("button", {
       type: "button", "aria-pressed": String(pref("cmpsize", "m") === k), "data-i18n": `wall.size.${k}`,
       on: {click: () => { setPref({cmpsize: k}); drawMain(); }}}))));
-  drawDetail(s, d, detail);
+  drawDetail(s, d, detail, list);
   return h("div.cgridwrap", {}, tools, h("div.cgscroll", {}, box), detail);
 }
 
 // 格狀的詳細列：目前選到的那張的完整差異與動作
-function drawDetail(s, d, box) {
-  const it = s.items.find(x => x.path === C.active);
+function drawDetail(s, d, box, list) {
+  const it = list.find(x => x.path === C.active);
   if (!it) { box.replaceChildren(h("p.dim", {"data-i18n": "cmp.detailHint"})); translate(box); return; }
-  const ok = s.items.filter(x => !x.missing), i = s.items.indexOf(it), k = ok.indexOf(it);
+  const ok = list.filter(x => !x.missing), i = s.items.indexOf(it), k = ok.indexOf(it);
   box.replaceChildren(
     h("div.cdhd", {},
       h("b.clab.static", {text: label(i)}),
       h("span.dim", {text: it.missing ? t("cmp.missing") : it.img.filename, title: it.path}),
       h("span.sp"),
-      actions(s, it, i)),
+      actions(s, it, i, list)),
     h("div.cchips", {}, (k >= 0 ? d.per[k] : []).map(x => h("span.cchip", {text: x}))));
   translate(box);
 }
@@ -672,15 +695,18 @@ function removeBtn(s, it) {
                            }, dblclick: e => e.stopPropagation(), keydown: e => e.stopPropagation()}}, "✕");
 }
 
-function move(i, dir) {
-  const a = C.cur.items;
-  [a[i], a[i + dir]] = [a[i + dir], a[i]];
+// 左右移：跟畫面上的鄰居換位置（只看晉級或勝出時，畫面上的隔壁不一定是整組裡的隔壁）
+function move(it, dir, list) {
+  const a = C.cur.items, i = a.indexOf(it), j = a.indexOf(list[list.indexOf(it) + dir]);
+  if (i < 0 || j < 0) return;
+  [a[i], a[j]] = [a[j], a[i]];
   save();
   drawMain();
 }
 
+// 看大圖：← → 換張只在畫面上列出的圖之間
 function viewAt(it) {
-  const ok = C.cur.items.filter(x => !x.missing);
+  const ok = (C.shown || C.cur.items).filter(x => !x.missing);
   const pseudo = {items: ok.map(x => ({id: x.img.id, v: x.img.v, width: x.img.width, height: x.img.height, filename: x.img.filename})),
                   total: ok.length, offset: ok.length, loadMore: async () => {}, nodes: new Map()};
   openViewer(pseudo, it.img.id);
@@ -795,8 +821,12 @@ document.addEventListener("keydown", e => {
 });
 
 // 兩張滑桿：挑兩張左右拖曳對照
-function sliderView(s) {
-  const ok = s.items.map((it, i) => [it, i]).filter(([it]) => !it.missing);
+function sliderView(s, list) {
+  const ok = s.items.map((it, i) => [it, i]).filter(([it]) => !it.missing && list.includes(it));
+  // 選過的那張被篩掉了（只看晉級或勝出）：換成列出來的第一、二張
+  const idx = ok.map(([, i]) => i);
+  if (!idx.includes(C.pickA)) C.pickA = idx[0] ?? 0;
+  if (!idx.includes(C.pickB)) C.pickB = idx.find(i => i !== C.pickA) ?? C.pickA;
   const pick = (key, val) => h("select.chip", {"data-i18n-aria": key, on: {change: e => { C[key] = Number(e.target.value); drawMain(); }}},
     ok.map(([it, i]) => h("option", {value: String(i), text: `${label(i)} · ${it.img.filename}`, selected: i === val})));
   const A = s.items[C.pickA], B = s.items[C.pickB];
@@ -814,8 +844,8 @@ function sliderView(s) {
     h("div.cstage", {}, stage));
 }
 
-function diffTable(s, d) {
-  const ok = s.items.filter(it => !it.missing);
+function diffTable(s, d, list) {
+  const ok = list.filter(it => !it.missing);
   // 預設收起來：每張底下已經寫了差異，表格是要逐項對照時才打開
   return h("details.cdiff", {open: C.diffOpen, on: {toggle: e => { C.diffOpen = e.currentTarget.open; }}},
     h("summary", {}, t("cmp.diffSummary", {d: d.diff.length, s: d.same.length})),
@@ -845,8 +875,9 @@ async function delSet(btn) {
 // 用 canvas 把整組排成一張。格狀而且開著 XY 對照表時，照畫面上的表匯出：最上面是欄的表頭、左邊是列的表頭，
 // 每格放那一格的圖（只差 seed 這類的好幾張就並排），圖底下寫代號與表頭以外的差異。
 // 其他排法：每格一張圖（等寬），底下是代號與差異。兩種最上面都是組名與共同參數。
+// 只看晉級或勝出時，只匯出畫面上列出的那些
 async function exportImage(btn) {
-  const s = C.cur, ok = s.items.filter(it => !it.missing);
+  const s = C.cur, ok = (C.shown || s.items).filter(it => !it.missing);
   if (!ok.length) return;
   btn.disabled = true;
   btn.textContent = t("cmp.exporting");

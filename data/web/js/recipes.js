@@ -11,7 +11,7 @@
 import {get, post} from "./api.js";
 import {$, h, stem} from "./dom.js";
 import {applyParams, genSettings} from "./generate.js";
-import {lang, t, translate} from "./i18n.js";
+import {t, translate} from "./i18n.js";
 import {addLora, fmtWeight, loraTags, mapSampler, shiftKey, stripTopLoras} from "./options.js";
 import {closePop, openPop} from "./pop.js";
 
@@ -125,7 +125,7 @@ export function isModified(r) {
 
 // ── 套用 ──
 // 套用會改到的設定：取消套用時比對、放回去（模型與零件要另外存，見 unapplyRecipe）
-const UNDO_KEYS = ["MODEL", "SAMPLER", "SCHEDULE", "STEPS", "CFG", "CLIP_SKIP", "ANIMA_SHIFT", "ZIMAGE_SHIFT", "KREA2_SHIFT", "QWEN21_SHIFT", "FLUX2_SHIFT", "FLUX1_SHIFT", "FLUX1S_SHIFT", "WIDTH", "HEIGHT", "NEGATIVE", "PROMPT"];
+const UNDO_KEYS = ["MODEL", "SAMPLER", "SCHEDULE", "STEPS", "CFG", "CLIP_SKIP", "ANIMA_SHIFT", "ZIMAGE_SHIFT", "KREA2_SHIFT", "QWEN21_SHIFT", "FLUX2_SHIFT", "FLUX1_SHIFT", "FLUX1S_SHIFT", "MOSS_SHIFT", "WIDTH", "HEIGHT", "NEGATIVE", "PROMPT"];
 const PART_KEYS = ["VAE_OVERRIDE", "TE_OVERRIDE"];
 const snapOf = () => {
   const s = genSettings() || {};
@@ -207,7 +207,7 @@ export async function unapplyRecipe() {
   refreshBar();
 }
 
-// ── 生成台上的 Recipe 按鈕與膠囊列 ──
+// ── 生成台上的 Recipe 按鈕 ──
 const current = () => R.list.find(r => r.id === R.ui?.recipe) || null;
 
 export function recipeButton() {
@@ -220,27 +220,10 @@ export function recipeButton() {
     " ▾");
 }
 
-export function recipePills() {
-  // 取最常用的 8 個，但照名字排：點了不會跳到第一個（使用者筆記）
-  const list = [...R.list].sort((a, b) => (b.used || 0) - (a.used || 0) || b.updated - a.updated).slice(0, 8)
-    .sort((a, b) => (a.name || "").localeCompare(b.name || "", lang()));
-  if (!list.length) return null;
-  const cur = current();
-  return h("div.rpills", {id: "recipePills", role: "group", "data-i18n-aria": "rcp.quick"},
-    // 已經套用的那顆再點一次＝取消套用
-    list.map(r => h("button.pill", {type: "button", "aria-pressed": String(cur?.id === r.id),
-                                    title: cur?.id === r.id ? t("rcp.pillOff") : summary(r.data),
-                                    on: {click: () => (cur?.id === r.id ? unapplyRecipe() : applyRecipe(r.data, {id: r.id, name: r.name}))}},
-      r.name || t("rcp.untitled"))));
-}
-
 // 設定一改就更新「已修改」；套用或存檔後整條重畫
 export function refreshBar() {
   const btn = $("btnRecipe");
   if (btn) { const nb = recipeButton(); btn.replaceWith(nb); translate(nb); }
-  const pills = $("recipePills"), np = recipePills();
-  if (pills) { if (np) { pills.replaceWith(np); translate(np); } else pills.remove(); }
-  else if (np && $("slots")) { $("slots").after(np); translate(np); }   // 第一個 Recipe 剛存好時還沒有這一列
 }
 
 export function markModified() {

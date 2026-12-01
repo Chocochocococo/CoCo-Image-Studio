@@ -12,11 +12,14 @@ import {openEditor} from "./editor.js";
 import {saveFromImagePop} from "./recipes.js";
 import {closePop, openPop} from "./pop.js";
 import {addReference} from "./cnpanel.js";
-import {fmtWeight as fmtW, keepLoras, mapSampler, renameLora, shiftKey, withLoras} from "./options.js";
+import {activeRegions} from "./regionpanel.js";
+import {HIRES_ARCHS, fmtWeight as fmtW, keepLoras, mapSampler, renameLora, shiftKey, withLoras} from "./options.js";
 import {popoutOpener} from "./winrole.js";
 import {Wall} from "./wall.js";
 import {movePop, moveText, removeFiles, trashClick, trashLabel, trashText} from "./fileacts.js";
 import {chipView} from "./chips.js";
+import {keepShown, nsfwMode, setLevel} from "./nsfw.js";
+import {openReadImage} from "./readimg.js";
 
 const V = {wall: null, idx: -1, d: null, el: null, back: null, seq: 0, ui: null};
 
@@ -190,6 +193,33 @@ function toggleChips(it) {
   panel.querySelector(".vchipbtn")?.focus();
 }
 
+// NSFW 分級（使用者要求 2026-11-25）：一般／輕度／限制，按了是手動設定（優先於自動判斷），「改回自動」拿掉手動的。
+// d.nsfw 是自動判斷的（-1＝讀不了、null＝還沒判斷），d.nsfw_set 是手動的（server/nsfw.py）
+function nsfwRow(d) {
+  const box = h("div.vnsfw", {role: "group", "aria-labelledby": "vNsfwK"});
+  const draw = () => {
+    const lv = d.nsfw_set ?? (d.nsfw >= 0 ? d.nsfw : null);
+    const how = d.nsfw_set != null ? "nsfw.byUser" : d.nsfw == null ? "nsfw.none" : d.nsfw < 0 ? "nsfw.unreadable" : "nsfw.byAuto";
+    box.replaceChildren(...[
+      h("span.k", {id: "vNsfwK", "data-i18n": "view.nsfw"}),
+      h("div.seg", {}, [0, 1, 2].map(v => h("button", {type: "button", "aria-pressed": String(lv === v), "data-i18n": `nsfw.lv.${v}`,
+                                                       on: {click: () => change(v)}}))),
+      h("span.dim.small", {"data-i18n": how}),
+      d.nsfw_set != null ? h("button.mini", {type: "button", "data-i18n": "nsfw.toAuto", on: {click: () => change(null)}}) : null,
+    ].filter(Boolean));
+    translate(box);
+  };
+  const change = async v => {
+    keepShown(d.id);                       // 正在看的這張：改了分級也不馬上糊掉
+    const r = await setLevel([d.id], v);
+    if (r.error) { $("vNote").textContent = t("lib.err", {msg: r.error}); return; }
+    d.nsfw_set = v;
+    draw();
+  };
+  draw();
+  return box;
+}
+
 function detailPanel(d, it) {
   const extra = d.extra || {};
   const shift = extra.Shift ?? extra.shift;
@@ -205,9 +235,14 @@ function detailPanel(d, it) {
   const from = extra.init ? String(extra.init).split(/[\\/]/).pop() : "";
   // 品質標籤（server/presets.py）：開關與自動加上的部分另外排，使用者寫的那份只給送到生成區用
   const others = Object.entries(extra).filter(([k]) =>
-    !/^(shift|conditioning|init|strength|denoising strength|preset|preset_quality|preset_negative|user_prompt|user_negative)$/i.test(k));
+    !/^(shift|conditioning|init|strength|denoising strength|preset|preset_quality|preset_negative|user_prompt|user_negative|regions|regional prompts)$/i.test(k));
+  // 分區提示詞（regionpanel.js）：每個方框的提示詞另外列，點一下複製
+  const rgs = Array.isArray(extra.regions) ? extra.regions.filter(r => r && r.prompt) : [];
   const added = [extra.preset_quality, extra.preset_negative].some(Boolean);
   const ref = d.ref;                       // 探索找到的參考圖（不在圖庫裡）
+  // 圖庫收的 Eagle 檔案庫的圖（/api/detail 的 eagle）：唯讀，只能複製出去、不能丟；有 Eagle 的標籤與來源
+  const eg = d.eagle;
+  const egId = ref?.eagle || eg?.id, egTags = ref?.tags || eg?.tags, egUrl = ref?.url || eg?.url;
   const params = !!(d.prompt || d.model);
   const lib = fn => async e => { const id = await libId(d, e.currentTarget); if (id != null) fn(id, e.currentTarget); };
   // 搬移、丟進回收桶：只有從兩道圖庫的牆（工作室、圖庫空間）打開時有——比較、探索的清單不是圖庫的牆，丟掉之後更新不了
@@ -224,12 +259,16 @@ function detailPanel(d, it) {
                                 on: {click: closeViewer}}, "✕")),
     h("p.dim.vmeta", {text: [`${d.width} × ${d.height}`, size, date].filter(Boolean).join(" · ")}),
     ref ? null : stars,
+    // NSFW 分級：開了模糊、或這張手動設過時才顯示（沒開的人用不到）
+    !ref && (nsfwMode() !== "off" || d.nsfw_set != null) ? nsfwRow(d) : null,
     h("div.vacts", {}, ...[
       !ref || params ? h("button.pill.primary", {type: "button", "data-i18n": "view.send",
                                                  on: {click: e => sendToGen(d, e.currentTarget)}}) : null,
       // 只送正、負面提示詞（使用者要求 2026-10-12）：模型、尺寸、seed 這些不動
       d.prompt ? h("button.pill", {type: "button", "data-i18n": "view.sendPrompt",
                                    on: {click: e => sendToGen(d, e.currentTarget, true)}}) : null,
+      // 用打標台的模型分析這張（readimg.js，使用者 2026-11-30）
+      ref ? null : h("button.pill", {type: "button", "data-i18n": "view.analyze", on: {click: () => openReadImage({id: d.id})}}),
       ref ? null : h("button.pill", {type: "button", "data-i18n": "lib.reveal", on: {click: () => post("/api/reveal", {id: d.id})}}),
       h("button.pill", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "lib.toCompare",
                         "data-i18n-title": ref ? "view.importHint" : null,
@@ -267,20 +306,21 @@ function detailPanel(d, it) {
       h("a.pill", {href: `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(pinterestQuery(
         ref ? {kind: "ref", tags: ref.tags, name: ref.name} : {kind: "lib", prompt: d.extra?.user_prompt ?? d.prompt}))}`,
                    target: "_blank", rel: "noopener", "data-i18n": "x.pinterest", "data-i18n-title": "x.pinterestHint"}),
-      ref?.eagle ? h("a.pill", {href: `eagle://item/${ref.eagle}`, "data-i18n": "x.openEagle"})
+      egId ? h("a.pill", {href: `eagle://item/${egId}`, "data-i18n": "x.openEagle"})
         : h("button.pill", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "eg.save",
                             "data-i18n-title": "eg.saveHint", on: {click: e => openPop("popEagle", e.currentTarget, () => eaglePop(d))}}),
-      ref?.url ? h("a.pill", {href: ref.url, target: "_blank", rel: "noopener", "data-i18n": "x.source"}) : null,
-      files ? h("button.pill", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": "lib.move",
-                                on: {click: e => openPop("popMove", e.currentTarget, () => movePop([d.id], V.wall.ui, moved))}}) : null,
-      files ? h("button.pill.vtrash", {type: "button", "data-i18n": trashLabel(),
-                                       on: {click: e => trashClick(e.currentTarget, [d.id], trashed)}}) : null,
+      egUrl ? h("a.pill", {href: egUrl, target: "_blank", rel: "noopener", "data-i18n": "x.source"}) : null,
+      files ? h("button.pill", {type: "button", "aria-haspopup": "dialog", "aria-expanded": "false", "data-i18n": eg ? "lib.copyOut" : "lib.move",
+                                on: {click: e => openPop("popMove", e.currentTarget, () => movePop([d.id], V.wall.ui, moved, {copyOnly: !!eg}))}}) : null,
+      // Eagle 的圖：交給 Eagle 丟進它自己的垃圾桶（使用者要求 2026-11-25）
+      files ? h("button.pill.vtrash", {type: "button", "data-i18n": eg ? "lib.trashEagle" : trashLabel(), "data-i18n-title": eg ? "lib.trashEagleHint" : "lib.trashKey",
+                                       on: {click: e => trashClick(e.currentTarget, [d.id], trashed, {eagle: !!eg})}}) : null,
     ].filter(Boolean)),
     h("p.vnote", {id: "vNote", role: "status"}),
-    // 參考圖：Eagle 的標籤（點一下複製）
-    ref?.tags?.length ? h("section.vsec", {},
+    // 參考圖、Eagle 檔案庫的圖：Eagle 的標籤（點一下複製）
+    egTags?.length ? h("section.vsec", {},
       h("div.vsh", {}, h("h3", {"data-i18n": "view.tags"})),
-      h("div.vres", {}, ref.tags.map(tg => copyable(h("span.rchip", {text: tg}), tg)))) : null,
+      h("div.vres", {}, egTags.map(tg => copyable(h("span.rchip", {text: tg}), tg)))) : null,
     h("section.vsec", {},
       h("div.vres", {},
         d.model ? copyable(h("span.rchip", {title: d.model}, h("b", {"data-i18n": "view.model"}), stem(d.model)), stem(d.model)) : null,
@@ -297,6 +337,11 @@ function detailPanel(d, it) {
         [extra.preset_quality && t("view.presetQ", {tags: extra.preset_quality}),
          extra.preset_negative && t("view.presetN", {tags: extra.preset_negative})].filter(Boolean).join(" · ")) : null)
       : h("p.dim", {"data-i18n": "view.noParams"}),
+    rgs.length ? h("section.vsec", {},
+      h("div.vsh", {}, h("h3", {"data-i18n": "view.regions"}),
+        ["blend", "apart"].includes(extra.regions_compose) ? h("span.dim.small", {"data-i18n": `rg.compose.${extra.regions_compose}`}) : null),
+      rgs.map((r, i) => copyable(h("p.vtext.vrg", {}, h("span.rgnum", {"data-c": String(i % 6), text: String(i + 1)}), String(r.prompt)),
+                                 String(r.prompt)))) : null,
     d.negative ? h("details.vsec", {},
       h("summary", {}, h("h3", {"data-i18n": "view.negative"})),
       chips ? chipView(d.negative, copyable) : copyable(h("p.vtext", {text: d.negative}), d.negative)) : null,
@@ -469,7 +514,7 @@ async function rate(d, it, r) {
 const imageLoras = d => (d.loras || []).map(l => ({name: stem(l.file), weight: l.weight}));
 const key = s => stem(s).toLowerCase();
 
-async function sendToGen(d, btn, only = false) {
+export async function sendToGen(d, btn, only = false) {
   const notes = [];        // 沒帶到的東西（黃字提醒）
   const info = [];         // 順便做了的事（例如換了模型）
   // 開著品質標籤生成的：只帶使用者自己寫的，自動加上的那些生成時會再加，不然會一直疊上去
@@ -480,8 +525,24 @@ async function sendToGen(d, btn, only = false) {
                  NEGATIVE: ex.user_negative ?? d.negative ?? ""};
   if (keep) info.push(t("view.keptLoras"));
   else await checkLoras(d, patch, info, notes);
+  withRegions(d, patch, info);
   if (!only) await withParams(d, patch, info, notes);
   await deliver(patch, {text: [t(only ? "view.sentPrompt" : "view.sent"), ...info, ...notes].join(" · "), kind: notes.length ? "warn" : "ok"}, btn);
+}
+
+// 分區提示詞（regionpanel.js）也是提示詞的一部分，「只送提示詞」也帶：這張有用就帶回方框與各自的提示詞（換掉生成台原本的方框）；
+// 這張沒有用、生成台的分區又開著，先關掉（方框留著），不然送過去畫出來會不一樣
+function withRegions(d, patch, info) {
+  const rg = (d.extra || {}).regions;
+  if (Array.isArray(rg) && rg.some(r => r && Array.isArray(r.box) && r.prompt)) {
+    patch.REGIONS = rg.filter(r => r && Array.isArray(r.box) && r.prompt).map(r => ({box: r.box.map(Number), prompt: String(r.prompt)}));
+    patch.REGIONS_ON = true;
+    patch.REGIONS_COMPOSE = (d.extra || {}).regions_compose || "together";    // 構圖方式也照這張
+    info.push(t("view.rgBack", {n: patch.REGIONS.length}));
+  } else if (activeRegions(genSettings()).length) {
+    patch.REGIONS_ON = false;
+    info.push(t("view.rgOff"));
+  }
 }
 
 // 這張圖的 LoRA 找不到檔案的先講；名字找不到但記了雜湊值的（改過名），換成新名字
@@ -509,7 +570,43 @@ async function checkLoras(d, patch, info, notes) {
   } catch { /* 找不到資源清單時照樣帶入參數，生成時後端會再提醒 */ }
 }
 
-// 送到生成區的其他參數：尺寸、步數、CFG、seed、取樣器、模型、shift、NGMS 與加權方式、ControlNet
+// 圖的參數裡的 Hires fix（Forge 的寫法，CoCo 生成台的 Hires fix 也照寫）：{scale, strength, steps, upscaler} 或 null。
+// 精修的高清化也寫 Hires upscale，但它有底圖（init）或 upscale，不算；Forge 照目標尺寸放大的（Hires resize）沒有倍數，不帶
+export function hiresOf(ex) {
+  if (!ex || ex.init || ex.upscale) return null;
+  const scale = Number(ex["Hires upscale"]);
+  if (!Number.isFinite(scale) || scale < 1) return null;
+  const strength = Number(ex["Denoising strength"]);
+  return {scale, strength: Number.isFinite(strength) && strength > 0 ? strength : 0.7,      // 沒寫是 Forge 的預設 0.7
+          steps: Math.max(0, Math.round(Number(ex["Hires steps"]) || 0)), upscaler: String(ex["Hires upscaler"] || "")};
+}
+
+// Hires fix（生成台，SD 1.5 以外；使用者要求 2026-12-01）：照這張圖開或關，倍數、幅度、步數、放大模型也照這張，
+// 不然畫出來的質感會差很多（Forge 的畫材紋路就是 Hires fix 重繪出來的）。放大模型找不到、又要放大時改用一般縮放並提醒
+async function withHires(ex, patch, info, notes) {
+  try {
+    const st = await get("/api/settings");
+    if (!HIRES_ARCHS.includes(st.MODEL_ARCH)) return;
+    const hz = hiresOf(ex);
+    if (!hz) {
+      if (st.HIRES) {
+        patch.HIRES = false;
+        info.push(t("view.hiresOff"));
+      }
+      return;
+    }
+    Object.assign(patch, {HIRES: true, HIRES_SCALE: hz.scale, HIRES_STRENGTH: hz.strength, HIRES_STEPS: hz.steps});
+    if (hz.scale > 1) {
+      const ups = (await get("/api/refine/upscalers").catch(() => ({}))).items || [];
+      const hit = ups.find(m => key(m.name) === key(hz.upscaler));
+      patch.HIRES_UPSCALER = hit ? hit.name : "";
+      if (!hit && hz.upscaler && key(hz.upscaler) !== "lanczos") notes.push(t("view.hiresNoUp", {name: hz.upscaler}));
+    }
+    info.push(t("view.hiresOn", {s: hz.scale, d: hz.strength}));
+  } catch { /* 讀不到設定就不動 Hires fix */ }
+}
+
+// 送到生成區的其他參數：尺寸、步數、CFG、seed、取樣器、模型、shift、NGMS 與加權方式、Hires fix、ControlNet
 async function withParams(d, patch, info, notes) {
   const ex = d.extra || {};
   for (const [k, v] of [["WIDTH", d.width], ["HEIGHT", d.height], ["STEPS", d.steps], ["CFG", d.cfg],
@@ -555,6 +652,7 @@ async function withParams(d, patch, info, notes) {
       }
     }
   } catch { /* 讀不到設定就不動這兩個 */ }
+  await withHires(ex, patch, info, notes);
 
   // ControlNet：圖裡記了參考圖就一起帶回（模型或參考圖找不到的列出來）；這張沒用參考圖，生成台開著的先關掉，
   // 不然送過去畫出來會跟這張不一樣
@@ -591,11 +689,18 @@ async function deliver(patch, notice, btn) {
 }
 
 document.addEventListener("keydown", e => {
-  if (!viewerOpen() || e.defaultPrevented) return;
+  // 「分析提示詞」開的讀取圖片蓋在上面時，按鍵都是它的（方向鍵不換底下這張）
+  if (!viewerOpen() || e.defaultPrevented || document.querySelector(".riwrap")) return;
   const typing = e.target instanceof Element && e.target.closest("input, textarea");
   if (e.key === "Escape") { e.preventDefault(); closeViewer(); }
   else if (e.key === "ArrowLeft" && !typing) { e.preventDefault(); step(-1); }
   else if (e.key === "ArrowRight" && !typing) { e.preventDefault(); step(1); }
+  // Delete：等於按這張的「丟進回收桶」（或「刪除」），一樣要按兩次、被用到的先問（使用者要求 2026-11-24）。
+  // 確認視窗開著時不動（不然會再疊一個）；Eagle 的圖丟進 Eagle 的垃圾桶；比較或探索開的看大圖沒有這顆按鈕，按了沒反應
+  else if (e.key === "Delete" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !document.querySelector(".confirm")) {
+    const btn = V.el.querySelector(".vtrash");
+    if (btn) { e.preventDefault(); btn.click(); }
+  }
   else if (e.key === "Tab") {
     // 焦點留在視窗裡
     const f = [...V.el.querySelectorAll("button:not([disabled]), summary, [href], input")].filter(x => x.offsetParent);

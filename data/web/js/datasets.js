@@ -1,6 +1,7 @@
 // 訓練空間的 01 資料集（server/dataset.py 的 library，像 OneTrainer 的 concept 清單）：每個資料集一張卡片——
 // 封面（沒選就是第一張）、名字、張數、有標籤的張數、觸發詞、每張重複幾次、訓練過幾次、備註。
-// 點卡片 → 02 打標；「＋ 新增資料集」選資料夾（可以新建）；× 從清單移除（按兩次，資料夾裡的檔案不動）。
+// 點卡片 → 02 打標；「＋ 新增資料集」選資料夾（可以新建）；× 從清單移除（按兩次，資料夾裡的檔案不動）；
+// 卡片底下「打開資料夾」用檔案總管打開。
 
 import {get, post} from "./api.js";
 import {$, h} from "./dom.js";
@@ -55,9 +56,17 @@ function card(it) {
         it.repeats ? h("span.small.dim", {text: t("dsl.repeats", {n: it.repeats})}) : null,
         last ? h("span.small.dim", {text: t("dsl.runs", {n: it.n_runs, name: last.name, date: String(last.date || "").slice(0, 10)})}) : null,
         it.note ? h("span.small.dim.dslnote", {text: it.note}) : null)),
+    // 用檔案總管打開這個資料夾（使用者要求 2026-11-13）；資料夾不見了按不了
+    h("div.dslacts", {}, h("button.mini", {type: "button", disabled: it.missing, "data-i18n": "dsl.openFolder", title: it.path,
+                                           on: {click: () => openFolder(it)}})),
     h("button.mini.dslrm", {type: "button", "data-armed": armed ? "1" : null, "data-i18n-title": "dsl.remove",
                             "aria-label": armed ? t("dsl.removeSure") : t("dsl.remove"),
                             on: {click: () => remove(it)}}, armed ? t("dsl.removeSure") : "×"));
+}
+
+async function openFolder(it) {
+  const d = await post("/api/dataset/open_folder", {dir: it.path}).catch(e => ({error: e.message}));
+  if (d.error) { L.msg = d.error; draw(); }
 }
 
 // 從清單移除：按兩次（第一次變成「確定移除？」，4 秒內再按才移除）

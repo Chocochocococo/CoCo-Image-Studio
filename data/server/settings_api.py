@@ -44,6 +44,8 @@ ARCH_DEFAULTS = {
     "flux1s": {"STEPS": 4, "CFG": 1.0, "SAMPLER": "Euler", "SCHEDULE": "Normal"},
     # Kontext 官方範例：28 步、guidance 2.5
     "kontext": {"STEPS": 28, "CFG": 2.5, "SAMPLER": "Euler", "SCHEDULE": "Normal"},
+    # MOSS-Image 官方建議（core/moss.DEFAULT_*）：50 步、CFG 3、flow-matching Euler
+    "moss": {"STEPS": 50, "CFG": 3.0, "SAMPLER": "Euler", "SCHEDULE": "Normal"},
 }
 
 
@@ -96,8 +98,15 @@ def _scan_dirs_key(values):
     }))
 
 
+def _eagle_key(values):
+    """圖庫的 Eagle 檔案庫比較用：檔案庫（不分大小寫）與選的資料夾，順序不算"""
+    return tuple(sorted(
+        (os.path.normcase(os.path.normpath(str(v.get("path") or "").strip())), tuple(sorted(v.get("folders") or [])))
+        for v in (values or []) if isinstance(v, dict) and str(v.get("path") or "").strip()))
+
+
 def update_settings(data):
-    """儲存設定；只有掃描根目錄真的改變時才重建圖庫索引。"""
+    """儲存設定；只有掃描根目錄或圖庫的 Eagle 檔案庫真的改變時才重建圖庫索引。"""
     with SETTINGS_APPLY_LOCK:
         before = SET.load()
         data = dict(data or {})
@@ -111,8 +120,18 @@ def update_settings(data):
         importlib.reload(C)
         after = settings_out()
         scan_changed = (_scan_dirs_key(before.get("SCAN_DIRS")) !=
-                        _scan_dirs_key(after.get("SCAN_DIRS")))
+                        _scan_dirs_key(after.get("SCAN_DIRS")) or
+                        _eagle_key(before.get("SCAN_EAGLE")) != _eagle_key(after.get("SCAN_EAGLE")))
 
+    if "NSFW_BLUR" in data:
+        from . import nsfw
+        nsfw.kick()              # 開了模糊：背景馬上開始判斷分級，不等下一輪
+    if "MCP_ENABLED" in data:
+        from . import mcp
+        try:
+            mcp.sync_token_file()    # AI 助理：打開就寫出通行碼檔（MCP 小程式讀），關掉就刪
+        except OSError:
+            pass                     # 設定已經存好；寫不了檔（很少見）下次開 CoCo 會再寫，開的時候主控台會說
     idx = run_index(quiet=True) if scan_changed else {}
     out = {"ok": True, "settings": after,
            "index": idx.get("msg", ""),

@@ -166,6 +166,9 @@ def detect_arch(path: Path):
     # Qwen Image 2.1 的 ComfyUI 式單檔：共用的 modulation、txt_in.in_layer
     if _qwen21().is_qwen21(keys):
         return "qwen21"
+    # MOSS-Image 的 ComfyUI 式單檔：全模型共用的 shared_block_modulation、video_embedder
+    if _moss().is_moss(keys):
+        return "moss"
     if ("conditioner.embedders.1" in j or "text_encoders.clip_g" in j
             or "text_encoder_2." in j or "add_embedding" in j):
         return "sdxl"
@@ -227,6 +230,14 @@ def _flux1():
     return flux1
 
 
+def _moss():
+    try:
+        from core import moss
+    except ImportError:
+        import moss
+    return moss
+
+
 # FLUX.2 [klein] 的兩個架構代號（core/flux2.py 共用）
 FLUX2_ARCHS = ("klein4", "klein9")
 # FLUX.1 的架構代號（core/flux1.py 共用）：dev 系、schnell、Kontext
@@ -234,9 +245,10 @@ FLUX1_ARCHS = ("flux1", "flux1s", "kontext")
 
 
 def is_flow(pipe):
-    """flow matching 的拆分式架構（Anima、Z-Image、Krea 2、Qwen Image 2.1、FLUX.2 klein、FLUX.1）：取樣器、記憶體、存圖參數走同一套"""
+    """flow matching 的拆分式架構（Anima、Z-Image、Krea 2、Qwen Image 2.1、FLUX.2 klein、FLUX.1、MOSS-Image）：
+    取樣器、記憶體、存圖參數走同一套"""
     return any(getattr(pipe, a, False) for a in ("_coco_is_anima", "_coco_is_zimage", "_coco_is_krea2", "_coco_is_qwen21",
-                                                 "_coco_is_flux2", "_coco_is_flux1"))
+                                                 "_coco_is_flux2", "_coco_is_flux1", "_coco_is_moss"))
 
 
 PREFIXES = ("", "model.", "module.", "text_model.", "transformer.",
@@ -560,6 +572,10 @@ def _to_device(pipe, vram_mode, log):
         _flux1().place(pipe, vram_mode, log)
         pipe._coco_vram = vram_mode
         return pipe
+    if getattr(pipe, "_coco_is_moss", False):       # MOSS-Image 也是
+        _moss().place(pipe, vram_mode, log)
+        pipe._coco_vram = vram_mode
+        return pipe
     park = _anima().parked(vram_mode) if anima else _zimage().parked(vram_mode) if zimg else ()
 
     def to_gpu(names):
@@ -690,6 +706,12 @@ def load_model(model, vram_mode="normal", log=print,
         if arch in FLUX1_ARCHS:
             # FLUX.1：只有主模型的檔，或全包的檔（自帶的零件沒另外選就用檔案裡的）；文字編碼器欄是 T5，CLIP-L 另外帶
             pipe = _flux1().load(p, vae_path, te_path, clip_path or None, log=log, fp8=fp8_weights)
+            _to_device(pipe, vram_mode, log)
+            log(i18n.tr("eng.loadedIn", s=f"{time.time() - t0:.1f}"))
+            return pipe
+        if arch == "moss":
+            # MOSS-Image 也只有 transformer：VAE（FLUX.2 的）與文字編碼器（Qwen3.5-9B）要另外指定
+            pipe = _moss().load(p, vae_path, te_path, log=log, fp8=fp8_weights)
             _to_device(pipe, vram_mode, log)
             log(i18n.tr("eng.loadedIn", s=f"{time.time() - t0:.1f}"))
             return pipe
@@ -855,6 +877,10 @@ def apply_scheduler(pipe, sampler, schedule=None, log=print, shift=None):
         # 同上：σ 照官方算好（flux1.schedule）；dev 的 shift 是「1024² 時」的值，schnell 的是固定值
         _flux1().set_scheduler(pipe, sampler, schedule, shift, log)
         return
+    if getattr(pipe, "_coco_is_moss", False):
+        # 同上：σ 照官方算好（moss.sigmas）；shift 是固定值（官方 5），不看解析度
+        _moss().set_scheduler(pipe, sampler, schedule, shift, log)
+        return
 
     sampler, legacy = split_sampler(sampler or "Euler a")
     if legacy and not schedule:
@@ -986,8 +1012,15 @@ def _lora_targets(pipe):
         if getattr(pipe, "_coco_is_flux1", False):
             # FLUX.1：同樣是 BFL 原始命名，qkv 拆三個、單流的 linear1 拆四個（q、k、v、MLP）
             idx.update(_flux1().lora_alias(unet))
+        for k, v in _sgm_alias(unet).items():
+            # SDXL／SD 1.5：kohya 的 SDXL LoRA 用原始的 UNet 命名（input_blocks…），見 _sgm_alias
+            idx.setdefault(k, v)
         # diffusion_model.／transformer. 開頭的是 ComfyUI／diffusers 的寫法（點分隔，查表前換成底線）
-        out.append((("lora_unet_", "diffusion_model.", "transformer."), unet, idx))
+        prefixes = ("lora_unet_", "diffusion_model.", "transformer.")
+        if getattr(pipe, "_coco_is_moss", False):
+            # MOSS-Image 的修圖 LoRA（moss-edit-lora 格式）：鍵名就是主模型的模組路徑、沒有前綴（layers.0.proj.q）
+            prefixes += ("",)
+        out.append((prefixes, unet, idx))
     te1 = getattr(pipe, "text_encoder", None)
     if te1 is not None:
         out.append((("lora_te1_", "lora_te_"), te1, _te_index(te1)))
@@ -1007,6 +1040,72 @@ def _te_index(model):
         if not k.startswith("text_model_"):
             idx.setdefault(f"text_model_{k}", v)
     return idx
+
+
+# ResBlock 裡的層：diffusers 的名稱 → 原始（Stability）的名稱
+_SGM_RES = {"norm1": "in_layers.0", "conv1": "in_layers.2", "time_emb_proj": "emb_layers.1",
+            "norm2": "out_layers.0", "conv2": "out_layers.3", "conv_shortcut": "skip_connection"}
+_SGM_TOP = {"conv_in": "input_blocks.0.0", "conv_norm_out": "out.0", "conv_out": "out.2",
+            "time_embedding.linear_1": "time_embed.0", "time_embedding.linear_2": "time_embed.2",
+            "add_embedding.linear_1": "label_emb.0.0", "add_embedding.linear_2": "label_emb.0.2"}
+
+
+def _sgm_name(name, per, up_attn):
+    """diffusers 的 UNet 模組路徑 → 原始 UNet 的路徑；認不得的回 None。
+    per：每段幾層（layers_per_block）；up_attn：up_blocks 每一段有沒有注意力（決定 Upsample 排第幾個）"""
+    if name in _SGM_TOP:
+        return _SGM_TOP[name]
+    p = name.split(".")
+    if len(p) < 3:
+        return None
+    if p[0] == "mid_block" and p[2].isdigit():
+        if p[1] == "resnets" and len(p) == 4 and p[3] in _SGM_RES:
+            return f"middle_block.{0 if p[2] == '0' else 2}.{_SGM_RES[p[3]]}"
+        if p[1] == "attentions":
+            return "middle_block.1." + ".".join(p[3:])
+        return None
+    if p[0] not in ("down_blocks", "up_blocks") or not p[1].isdigit() or len(p) < 5 or not p[3].isdigit():
+        return None
+    b, kind, i, rest = int(p[1]), p[2], int(p[3]), p[4:]
+    if p[0] == "down_blocks":
+        if kind == "downsamplers" and rest == ["conv"]:
+            return f"input_blocks.{(b + 1) * (per + 1)}.0.op"
+        n = 1 + b * (per + 1) + i                 # input_blocks.0 是 conv_in；每段 per 層＋一個 Downsample
+    else:
+        if kind == "upsamplers" and rest == ["conv"]:
+            return f"output_blocks.{b * (per + 1) + per}.{2 if up_attn[b] else 1}.conv"
+        n = b * (per + 1) + i                     # 每段 per + 1 層，Upsample 跟最後一層同一格
+    if kind == "resnets" and len(rest) == 1 and rest[0] in _SGM_RES:
+        return f"{'input' if p[0] == 'down_blocks' else 'output'}_blocks.{n}.0.{_SGM_RES[rest[0]]}"
+    if kind == "attentions":
+        return f"{'input' if p[0] == 'down_blocks' else 'output'}_blocks.{n}.1." + ".".join(rest)
+    return None
+
+
+def _sgm_alias(unet):
+    """原始 UNet 命名的 LoRA 鍵 → diffusers 的模組路徑（SDXL、SD 1.5 的 UNet2DConditionModel）。
+
+    kohya sd-scripts 訓練的 SDXL LoRA（Civitai 上大多數）用 Stability 原始程式的命名：
+        lora_unet_input_blocks_4_1_transformer_blocks_0_attn1_to_q   （= down_blocks.1.attentions.0…）
+        lora_unet_middle_block_0_in_layers_2                          （= mid_block.resnets.0.conv1）
+    只查 diffusers 的名稱的話，UNet 部分整段被靜靜略過、只剩文字編碼器，而且因為有套到一些，
+    紀錄照樣寫「併入 264 個模組」看不出來（使用者回報 2026-11-30：同參數跟 Forge 畫風完全不一樣；
+    實測四個 LoRA 各少套 722～794 個模組）。Forge、ComfyUI 兩種命名都認。
+
+    照 UNet 本身的結構（每段幾層、哪幾段有注意力）算，不寫死 SDXL 的編號；注意力區塊裡面的名稱兩邊一樣。
+    不用 diffusers 的轉換函式（同 fuse_lora 的理由）。"""
+    per = getattr(getattr(unet, "config", None), "layers_per_block", None)
+    if not isinstance(per, int) or not all(hasattr(unet, a) for a in ("down_blocks", "mid_block", "up_blocks")):
+        return {}
+    up_attn = [hasattr(b, "attentions") for b in unet.up_blocks]
+    out = {}
+    for name, mod in unet.named_modules():
+        if not name or not hasattr(mod, "weight"):
+            continue
+        s = _sgm_name(name, per, up_attn)
+        if s:
+            out[s.replace(".", "_")] = name
+    return out
 
 
 def _te_changed(pipe, model):
@@ -1110,15 +1209,15 @@ def _fuse_lora(pipe, path, scale):
     store, dirty = _backup_store(pipe)
     calc = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # 先把同一個模組的 down / up / alpha 收在一起
+    # 先把同一個模組的 down / up / alpha 收在一起（.lora_A／.lora_B 後面沒有 .weight 的：MOSS-Image 修圖 LoRA 的 moss-edit-lora 格式）
     mods = {}
     for k, v in sd.items():
         for suf in (".lora_down.weight", ".lora_up.weight", ".alpha",
-                    ".lora_A.weight", ".lora_B.weight"):
+                    ".lora_A.weight", ".lora_B.weight", ".lora_A", ".lora_B"):
             if k.endswith(suf):
                 base = k[: -len(suf)]
-                slot = {".lora_down.weight": "down", ".lora_A.weight": "down",
-                        ".lora_up.weight": "up", ".lora_B.weight": "up",
+                slot = {".lora_down.weight": "down", ".lora_A.weight": "down", ".lora_A": "down",
+                        ".lora_up.weight": "up", ".lora_B.weight": "up", ".lora_B": "up",
                         ".alpha": "alpha"}[suf]
                 mods.setdefault(base, {})[slot] = v
                 break
@@ -1128,21 +1227,26 @@ def _fuse_lora(pipe, path, scale):
             raise ValueError(i18n.tr("eng.p.alphaShape", base=base, shape=tuple(parts['alpha'].shape)))
 
     merged = 0
-    why = {"no_pair": 0, "no_target": 0, "no_module": 0, "shape": 0}
+    why = {"no_pair": 0, "no_target": 0, "no_module": 0, "shape": 0, "dup": 0}
     sample = []
 
+    # 先決定每一組對到哪個模組
+    plan = []
     for base, parts in mods.items():
         if "down" not in parts or "up" not in parts:
             why["no_pair"] += 1
             continue
 
         hit = None
+        direct = False
         for prefixes, model, idx in targets:
             for pre in prefixes:
                 if base.startswith(pre):
-                    name = idx.get(base[len(pre):]) or idx.get(base[len(pre):].replace(".", "_"))
+                    key = base[len(pre):]
+                    name = idx.get(key) or idx.get(key.replace(".", "_"))
                     if name:
                         hit = (model, name)
+                        direct = isinstance(name, str) and name.replace(".", "_") == key.replace(".", "_")
                     break
             if hit:
                 break
@@ -1151,6 +1255,23 @@ def _fuse_lora(pipe, path, scale):
             why["no_target"] += 1
             if len(sample) < 3:
                 sample.append(base)
+            continue
+        plan.append((base, parts, hit, direct))
+
+    # 同一個模組被同一個檔裡的兩組對到（一個檔存了兩種命名、內容還不一樣，例如兩個 LoRA 合成一個檔）：
+    # 跟 Forge 一樣只套一組，照模組路徑寫的那組優先——Forge 的對照表先放原始命名、再放 diffusers 命名，
+    # 後放的蓋掉前面的。兩組都套的話效果變兩倍
+    owner = {}
+    for i, (_, _, hit, direct) in enumerate(plan):
+        slot = (id(hit[0]), hit[1])
+        j = owner.get(slot)
+        if j is None or (direct and not plan[j][3]):
+            owner[slot] = i
+    keep = set(owner.values())
+    why["dup"] = len(plan) - len(keep)
+
+    for i, (base, parts, hit, _) in enumerate(plan):
+        if i not in keep:
             continue
 
         # 一個 LoRA 對到好幾個模組（Z-Image 合起來的 qkv → 拆開的 to_q／to_k／to_v）：變化量照順序切開
@@ -1253,6 +1374,12 @@ def apply_loras(pipe, loras, log=print, applied=None):
         if n:
             log(i18n.tr("eng.p.loraOk", name=f.name, w=w, n=n))
             cur[p] = w
+            # 有套到一些、但有幾組沒套上：以前不出聲，SDXL 的 LoRA 少了整個 UNet 也看不出來（2026-11-30）
+            miss = sum(v for k, v in info["why"].items() if k != "dup")
+            if miss:
+                log("[!] " + i18n.tr("eng.p.loraPartial", name=f.name, miss=miss, total=info["total"] - info["why"].get("dup", 0)))
+                for smp in info["sample"]:
+                    log("    " + i18n.tr("eng.p.loraKey", k=smp))
         else:
             log("[X] " + i18n.tr("eng.p.loraNone", name=f.name, keys=info['keys'], total=info['total'], why=info['why']))
             for smp in info["sample"]:
@@ -1473,6 +1600,11 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
             log("[!] " + i18n.tr("eng.p.noCn", model=_flux1().TITLE[arch]))
         img, seed = _flux1().generate(pipe, req, on_step=on_step, log=log)
         return img, seed, arch, None
+    if getattr(pipe, "_coco_is_moss", False):
+        if req.get("controlnets"):
+            log("[!] " + i18n.tr("eng.p.noCn", model=_moss().TITLE))
+        img, seed = _moss().generate(pipe, req, on_step=on_step, log=log)
+        return img, seed, "moss", None
 
     staged, staged_by = _use_staged_decode(req, low_decode)
     if staged:
@@ -1506,7 +1638,7 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
     import embeddings
     if req.get("embeddings"):
         embeddings.ensure(pipe, req["embeddings"], log)
-    ti = pipe.__dict__.get("_coco_ti")
+    ti = embeddings.with_aliases(pipe.__dict__.get("_coco_ti"), req.get("embedding_aliases"))
 
     mode = cond_mode
     if mode == "auto":
@@ -1518,15 +1650,24 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
 
     clip_skip = _effective_clip_skip(pipe, req, log)
 
+    # 分區提示詞（core/regions.py）：只用在一般生成。有底圖的（精修、修臉、高清化）方框對不上，不用
+    boxes = [] if req.get("init_image") else [r for r in (req.get("regions") or []) if r.get("prompt") and r.get("box")]
+    reg = None
+
     if mode == "a1111":
         import conditioning
+        norm = req.get("emphasis") != "No norm"
         pe, pp, ne, npd = conditioning.encode_prompt(
             pipe, embeddings.expand(req["prompt"], ti), embeddings.expand(req.get("negative", ""), ti),
-            clip_skip=clip_skip, norm=req.get("emphasis") != "No norm")
+            clip_skip=clip_skip, norm=norm)
         kw.update(prompt_embeds=pe, negative_prompt_embeds=ne)
         if pp is not None:
             kw.update(pooled_prompt_embeds=pp,
                       negative_pooled_prompt_embeds=npd)
+        # 方框的提示詞向量要在文字編碼器搬走之前算好
+        if boxes:
+            reg = _region_state(pipe, req, boxes, lambda text: conditioning.encode_text(
+                pipe, embeddings.expand(text, ti), clip_skip=clip_skip, norm=norm), log)
         # 編完就把文字編碼器搬回 CPU。a1111 模式已經把提示詞算成向量，
         # 接下來幾十步去噪完全用不到它們，讓它們佔著 1.5 GB 沒有道理。
         # low 模式不用管，enable_model_cpu_offload 自己會處理。
@@ -1550,6 +1691,11 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
         # diffusers 的參數是「從下限再往前跳幾層」，不是 A1111 的層號本身，
         # 所以要換算後再傳入。clip_skip 已經夾過下限，相減不會是負的。
         kw["clip_skip"] = clip_skip - _clip_skip_floor(pipe)
+        # 方框也用管線自己的編碼（跟共用的提示詞一樣，超過 77 個 token 截掉）
+        if boxes:
+            reg = _region_state(pipe, req, boxes, lambda text: pipe.encode_prompt(
+                prompt=embeddings.expand(text, ti, full=False), device=pipe._execution_device, num_images_per_prompt=1,
+                do_classifier_free_guidance=False, clip_skip=kw["clip_skip"])[0], log)
 
     # img2img：換成共用同一組元件的 Img2Img 管線（不會重新配置記憶體）。
     # 要在這裡才建：文字編碼器可能剛被 _park_encoders 設成 None，
@@ -1579,6 +1725,11 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
         kw.update(image=load_init_image(req["init_image"], req["width"], req["height"]),
                   strength=min(1.0, max(STRENGTH_MIN, float(req.get("strength", 0.5)))),
                   num_inference_steps=n_all)
+        if req.get("_same_noise") and mask is None:
+            # Hires fix 的重繪（_hires_fix）：雜訊用第一輪那份。精度照第一輪起始雜訊的（diffusers 用提示詞向量的精度）
+            te2 = getattr(run, "text_encoder_2", None)
+            dtype = kw["prompt_embeds"].dtype if "prompt_embeds" in kw else (te2 if te2 is not None else run.unet).dtype
+            kw["latents"] = _same_noise_latents(run, kw["image"], n_all, kw["strength"], g, dtype)
         log(i18n.tr("eng.p.i2i", mode=i18n.tr("eng.inpaint") if mask is not None else "img2img", s=f"{kw['strength']:g}", run=total, n=n_all))
 
     # ControlNet（core/controlnet_run.py）：換成同一組元件加上 ControlNet 的管線；參考圖在這裡才做前處理（抽姿勢、深度…）
@@ -1611,10 +1762,11 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
             kw["callback"] = cb_old
             kw["callback_steps"] = 1
 
+    RG = _regions_mod()
     try:
         if staged:
             kw["output_type"] = "latent"
-            with _ngms(run, ngms_of(req)):
+            with _ngms(run, ngms_of(req)), RG.applied(getattr(run, "unet", None), reg):
                 lat = run(**kw).images
             if cn_cleanup:                      # ControlNet 先搬回系統記憶體，解碼才有空間
                 cn_cleanup()
@@ -1622,12 +1774,43 @@ def _generate_impl(pipe, req, cond_mode="auto", on_step=None, log=print,
             img = _decode_low(pipe, lat, log, may_keep=(staged_by == "自動"))
         else:
             # 交給 diffusers 自己處理 VAE 的精度，它會在需要時升到 fp32
-            with _ngms(run, ngms_of(req)):
+            with _ngms(run, ngms_of(req)), RG.applied(getattr(run, "unet", None), reg):
                 img = run(**kw).images[0]
     finally:
         if cn_cleanup:
             cn_cleanup()
+    if reg is not None and not reg.used:
+        log("[!] " + i18n.tr("eng.p.regionsSkipped"))
     return img, seed, mode, clip_skip
+
+
+def _regions_mod():
+    # 先找工作行程的那份（worker 用 import regions），不然同一個模組會載成兩份
+    try:
+        import regions as RG
+    except ImportError:
+        from core import regions as RG
+    return RG
+
+
+def _region_state(pipe, req, boxes, enc, log):
+    """分區提示詞：每個方框的提示詞向量是「共用的＋方框的」各自編碼再接起來（跟中間寫 BREAK 一樣）。
+    enc(文字) → [1, token 數, 維度]。共用的另外編一次：正面那份傳給管線前可能為了跟負面一樣長而重複過，不能直接拿"""
+    import torch
+    RG = _regions_mod()
+    shared = enc(req["prompt"])
+    own = [enc(r["prompt"]) for r in boxes]
+    ctxs = [torch.cat([shared, o], dim=1) for o in own]
+    # 構圖方式（RG.area_forward）：混合、分開時方框單獨算，用的共用提示詞拿掉人數（RG.strip_counts）
+    compose = req.get("regions_compose") if req.get("regions_compose") in ("blend", "apart") else "together"
+    actxs = None
+    if compose != "together":
+        bare = enc(RG.strip_counts(req["prompt"]))
+        actxs = [torch.cat([bare, o], dim=1) for o in own]
+    f = int(getattr(pipe, "vae_scale_factor", 8) or 8)
+    log(i18n.tr({"blend": "eng.p.regionsBlend", "apart": "eng.p.regionsSeparate"}.get(compose, "eng.p.regions"), n=len(boxes)))
+    return RG.Regions(ctxs, [r["box"] for r in boxes], (int(req["height"]) // f, int(req["width"]) // f),
+                      compose=compose, actxs=actxs)
 
 
 def ngms_of(req):
@@ -1738,7 +1921,109 @@ def generate(pipe, req, cond_mode="auto", on_step=None, log=print,
             return _face_fix(pipe, req, cond_mode, on_step, log, low_decode)
         if req.get("mask_image"):
             return _inpaint(pipe, req, cond_mode, on_step, log, low_decode)
+        if req.get("hires") and not req.get("init_image") and not req.get("edit_image"):
+            return _hires_fix(pipe, req, cond_mode, on_step, log, low_decode)
         return _generate_impl(pipe, req, cond_mode, on_step, log, low_decode)
+
+
+def hires_size(w, h, scale, align=8):
+    """Hires fix 第二輪的大小：照 Forge（寬 × 倍數取整數）再對齊。SDXL 對齊 8（latent 的一格，跟 Forge 一樣）；
+    其他架構（flow 架構，latent 再兩兩一組）對齊 16，跟生成台的寬高一樣（hires_align）"""
+    s = float(scale)
+    return int(w * s) // align * align, int(h * s) // align * align
+
+
+# Hires fix 能用的架構（2026-12-01 使用者要求擴充到 SDXL 以外）：SD 1.5 沒有 img2img 的路，其他都有
+HIRES_FLAGS = ("_coco_is_anima", "_coco_is_zimage", "_coco_is_krea2", "_coco_is_qwen21", "_coco_is_flux2", "_coco_is_flux1",
+               "_coco_is_moss")
+
+
+def hires_ok(pipe):
+    return _is_sdxl(pipe) or any(getattr(pipe, f, False) for f in HIRES_FLAGS)
+
+
+def hires_align(pipe):
+    return 8 if _is_sdxl(pipe) else 16
+
+
+def upscaler_label(path):
+    """放大模型寫進參數的名字：檔名去掉副檔名（跟放大模型清單顯示的一樣，4x-X.pth.pt 這種兩層的也拿掉）；沒選是 Lanczos"""
+    if not path:
+        return "Lanczos"
+    name = Path(str(path)).name
+    while True:
+        low = name.lower()
+        ext = next((e for e in (".safetensors", ".pth", ".pt") if low.endswith(e) and len(name) > len(e)), None)
+        if not ext:
+            return name
+        name = name[:-len(ext)]
+
+
+def _is_sdxl(pipe):
+    """SDXL 的管線（含 Pony、Illustrious、NoobAI）。不能看 text_encoder_2：平衡模式編碼完會設成 None，FLUX.1 也有一顆"""
+    return "StableDiffusionXL" in type(pipe).__name__
+
+
+def _hires_fix(pipe, req, cond_mode, on_step, log, low_decode):
+    """Hires fix（使用者要求 2026-12-01，照 Forge 的做法）：先照原本的大小畫一張，放大到倍數的大小（1 倍不放大；
+    有選放大模型用模型，不然 Lanczos），再整張重繪一次。
+
+    **重繪時加回第一輪同一份雜訊**（同一個 seed、同一個亂數來源重新產生，見 _same_noise_latents）：Forge 的
+    sample_hr_pass 每一輪都重新建 ImageRNG，取到的就是第一輪那份。畫面上畫材、紙張那種細紋就是這樣來的——
+    實測（RTX 5080、使用者那張的參數）重繪換一份新雜訊細紋強度 5.0，同一份 8.0，Forge 的圖 8.9。
+
+    步數照 CoCo 的 img2img：介面的步數＝實際跑的步數（Forge 的 Hires fix 也是：30 步、0.4 → 排程 75 步跑後 30 步）；
+    req["hires"]["steps"] 是 0 就跟第一輪一樣。ControlNet、分區只用在第一輪。
+    進度條把兩輪接成一條。回傳的 seed、條件編碼、clip skip 是第一輪的（第二輪照用）。
+
+    SDXL 以外的架構（2026-12-01 擴充）：各自的 img2img 都是自己加雜訊——底圖編碼取平均值（不用亂數）、
+    雜訊是同一個 seed 新的 generator 取的第一份，跟第一輪起始雜訊同一份（形狀、精度不同的架構另外處理，見各架構）。
+    SD 1.5 沒有 img2img 的路，只畫第一輪"""
+    hf = req["hires"]
+    if not hires_ok(pipe):
+        log("[!] " + i18n.tr("eng.p.hiresArch"))
+        return _generate_impl(pipe, dict(req, hires=None), cond_mode, on_step, log, low_decode)
+    W, H = int(req["width"]), int(req["height"])
+    HW, HH = hires_size(W, H, hf.get("scale") or 1, hires_align(pipe))
+    n1 = int(req["steps"])
+    n2 = int(hf.get("steps") or 0) or n1
+    total = n1 + n2
+    first = (lambda i, n: on_step(i, total)) if on_step else None
+    second = (lambda i, n: on_step(n1 + i, total)) if on_step else None
+    img, seed, mode, clip_skip = _generate_impl(pipe, dict(req, hires=None), cond_mode, first, log, low_decode)
+    if (HW, HH) != (W, H):
+        try:
+            from core import upscale as U
+        except ImportError:
+            import upscale as U
+        model = hf.get("upscaler") or None
+        log(i18n.tr("eng.p.hiresUp", w=W, h=H, fw=HW, fh=HH, m=Path(model).name if model else "Lanczos"))
+        img = U.upscale_to(img, (HW, HH), model)
+        if model:
+            U.release()                                     # 放大模型用完就卸載，顯示卡留給重繪
+    strength = min(1.0, max(STRENGTH_MIN, float(hf.get("strength") or 0.4)))
+    log(i18n.tr("eng.p.hires", s=f"{strength:g}", w=HW, h=HH))
+    sub = dict(req, hires=None, init_image=img, width=HW, height=HH, steps=n2, strength=strength, seed=seed,
+               _same_noise=True, regions=None, controlnets=None)
+    out, _, _, _ = _generate_impl(pipe, sub, mode, second, log, low_decode)
+    return out, seed, mode, clip_skip
+
+
+def _same_noise_latents(run, image, n_all, strength, generator, dtype):
+    """Hires fix 的重繪：自己把底圖編碼、加雜訊，交給管線（latents=）。雜訊是 generator 取出的第一份——
+    跟第一輪起始雜訊同一個 seed、同一種取法（diffusers 的 randn_tensor，形狀、精度都一樣），1 倍時逐位元相同。
+    交給 diffusers 自己做的話，底圖編碼（從分佈取樣）會先用掉 generator，雜訊就換了一份。
+    編碼用另一個 generator（同樣從分佈取樣）；之後每一步要的雜訊（Euler a 這類）照樣從 generator 接著取，跟 Forge 的順序一樣"""
+    import torch
+    from diffusers.utils.torch_utils import randn_tensor
+    device = run._execution_device
+    run.scheduler.set_timesteps(n_all, device=device)
+    timesteps, _ = run.get_timesteps(n_all, strength, device)
+    t0 = timesteps[:1]
+    enc = torch.Generator(generator.device).manual_seed(generator.initial_seed() + 1)
+    init = run.prepare_latents(run.image_processor.preprocess(image), t0, 1, 1, dtype, device, generator=enc, add_noise=False)
+    noise = randn_tensor(init.shape, generator=generator, device=device, dtype=dtype)
+    return run.scheduler.add_noise(init, noise, t0)
 
 
 def _face_fix(pipe, req, cond_mode, on_step, log, low_decode):
@@ -1890,20 +2175,48 @@ def _release_cache():
         pass
 
 
+def _edit_work(pipe):
+    """用指示修圖只改塗到的地方時，這個模型要畫多大（各模組的 edit_work：跟它縮放條件圖的結果一樣大）"""
+    if getattr(pipe, "_coco_is_qwen21", False):
+        return _qwen21().edit_work
+    if getattr(pipe, "_coco_is_flux2", False):
+        return _flux2().edit_work
+    if getattr(pipe, "_coco_is_flux1", False):
+        return _flux1().edit_work
+    if getattr(pipe, "_coco_is_moss", False):
+        return _moss().edit_work
+    raise ValueError(i18n.tr("srv.h.needEditModel"))
+
+
 def _inpaint(pipe, req, cond_mode, on_step, log, low_decode):
     """局部重繪：依範圍裁出要重畫的那塊（masked 會放大），交給引擎重畫，再貼回原圖。
-    遮罩外的像素直接用原圖的，所以逐位元不變（見 core/inpaint.py）"""
+    遮罩外的像素直接用原圖的，所以逐位元不變（見 core/inpaint.py）。
+
+    用指示修圖畫了範圍（req 有 edit_image）也走這裡：裁出範圍（inpaint.plan_edit），裁出來的那塊同時是條件圖與起點，
+    strength 1 從純雜訊畫、每一步把範圍外換回原圖（各模組的修圖分支看到 _mask 就這樣做），再貼回"""
     try:
         from core import inpaint as IP
     except ImportError:
         import inpaint as IP
     W, H = int(req["width"]), int(req["height"])
-    full = load_init_image(req["init_image"], W, H)
+    edit = req.get("edit_image") is not None
+    full = load_init_image(req["edit_image"] if edit else req["init_image"], W, H)
     soft = IP.feather(IP.load_mask(req["mask_image"], (W, H)), req.get("mask_blur", IP.MASK_BLUR))
-    p = IP.plan((W, H), soft, req.get("inpaint_area", "whole"), int(req.get("mask_padding", IP.MASK_PADDING)),
-                max_up=float(req.get("max_upscale") or IP.MAX_UPSCALE))
+    if edit:
+        p = IP.plan_edit((W, H), soft, _edit_work(pipe))
+    else:
+        p = IP.plan((W, H), soft, req.get("inpaint_area", "whole"), int(req.get("mask_padding", IP.MASK_PADDING)),
+                    max_up=float(req.get("max_upscale") or IP.MAX_UPSCALE))
     if p is None:
         raise ValueError(i18n.tr("srv.rf.maskEmpty"))
+    if edit:
+        img, mask = IP.crop_inputs(full, soft, p)
+        box = p["box"]
+        log(i18n.tr("eng.p.editMasked", w=box[2] - box[0], h=box[3] - box[1], ww=p["work"][0], wh=p["work"][1]))
+        sub = dict(req, edit_image=img, init_image=img, strength=1.0, _mask=mask, width=p["work"][0], height=p["work"][1],
+                   _edit_name=Path(str(req["edit_image"])).name, controlnets=[])
+        out, seed, mode, clip = _generate_impl(pipe, sub, cond_mode, on_step, log, low_decode)
+        return IP.paste_back(full, out, soft, p), seed, mode, clip
     # 塗色：顏色先蓋在底圖上當起點（貼回時遮罩外還是用原本的 full）
     sketch = IP.load_sketch(req["sketch_image"], (W, H)) if req.get("sketch_image") else None
     start = IP.apply_sketch(full, sketch, soft) if sketch else full
@@ -1911,8 +2224,10 @@ def _inpaint(pipe, req, cond_mode, on_step, log, low_decode):
     if req.get("inpaint_fill") == "fill":
         # 移除東西：遮罩裡先用周圍的顏色糊掉，模型才不會照原本的畫回去；塗了顏色的地方不抹
         img = IP.fill(img, IP.crop_inputs(start, IP.unsketched(soft, sketch), p)[1] if sketch else mask)
-    # 局部重繪：生成台的參考圖對不上裁出來的那塊，不用；union 的「重繪」照裁出來的那塊做
-    sub = dict(req, init_image=img, _mask=mask, width=p["work"][0], height=p["work"][1], **_repaint_units(req, img, mask))
+    # 局部重繪：生成台的參考圖對不上裁出來的那塊，不用；union 的「重繪」照裁出來的那塊做。
+    # _upscale：裁出來的那塊放大了幾倍（修臉的小臉常常七八倍）；對底圖很忠實的模型（MOSS-Image）靠它補雜訊，其他架構不看
+    sub = dict(req, init_image=img, _mask=mask, width=p["work"][0], height=p["work"][1],
+               _upscale=p["work"][0] / max(1, p["box"][2] - p["box"][0]), **_repaint_units(req, img, mask))
     if p["box"] != (0, 0, W, H):
         log(i18n.tr("eng.p.masked", w=p['box'][2] - p['box'][0], h=p['box'][3] - p['box'][1], ww=p['work'][0], wh=p['work'][1]))
     out, seed, mode, clip = _generate_impl(pipe, sub, cond_mode, on_step, log, low_decode)
@@ -1940,6 +2255,8 @@ def render_env(pipe, cfg):
             env["weights"] = pipe._coco_weights        # 主模型的存放精度（Qwen Image 2.1 的 int8 檔）
         elif getattr(pipe, "_coco_fp8", False):
             env["weights"] = "fp8"                     # 主模型用 fp8 存放：出圖跟 bf16 不同
+        if getattr(pipe, "_coco_moss_math", ""):
+            env["math"] = pipe._coco_moss_math         # MOSS-Image 使用較快的運算：同 seed 的圖細節不同
     except Exception:
         pass
     if is_flow(pipe) and (cfg or {}).get("shift") not in (None, ""):
@@ -1967,7 +2284,7 @@ def save_image(img, out_dir: Path, req, seed, mode, model_name, loras,
         from core import naming
     except ImportError:
         import naming
-    anima = mode in ("anima", "zimage", "krea2", "qwen21", *FLUX2_ARCHS, *FLUX1_ARCHS)  # flow 架構：沒有 clip skip、排程照實際套用的
+    anima = mode in ("anima", "zimage", "krea2", "qwen21", "moss", *FLUX2_ARCHS, *FLUX1_ARCHS)  # flow 架構：沒有 clip skip、排程照實際套用的
     smp = sampler or req.get("sampler", "")
 
     # Anima 只收實際套用的排程（core/anima._record，沒套用的是 Normal）；以前一律寫 Normal、排程併在取樣器名字裡
@@ -2016,6 +2333,14 @@ def save_image(img, out_dir: Path, req, seed, mode, model_name, loras,
     if hires:
         i2i += (f", Hires upscale: {float(hires.get('scale', 2)):g}, "
                 f"Hires upscaler: {Path(hires['model']).stem if hires.get('model') else 'Lanczos'}")
+    # 生成台的 Hires fix（_hires_fix）：照 Forge 的欄位寫，Size 是第一輪的大小。有底圖的（修臉留原圖時修好的那張）不算
+    hfix = {} if (init or req.get("edit_image")) else (req.get("hires") or {})
+    if hfix:
+        hstr = min(1.0, max(STRENGTH_MIN, float(hfix.get("strength") or 0.4)))
+        hsteps = int(hfix.get("steps") or 0)
+        i2i += (f", Denoising strength: {hstr:g}, Hires upscale: {float(hfix.get('scale') or 1):g}"
+                + (f", Hires steps: {hsteps}" if hsteps else "")
+                + f", Hires upscaler: {upscaler_label(hfix.get('upscaler'))}")
     # LoRA：Forge 的寫法是 Lora hashes: "名字: 前 12 碼, …"（server/lorahash.py 算好帶在工作裡）；
     # 送回生成區時，LoRA 改過名也能用它找到
     # 只記實際套用的（loras 是生效中的清單）：Z-Image 這類還不能套 LoRA 的，提示詞裡寫了也不算
@@ -2048,6 +2373,8 @@ def save_image(img, out_dir: Path, req, seed, mode, model_name, loras,
         i2i += f", VAE dtype: {env['vae_dtype']}"
     if env.get("weights"):
         i2i += f", Model dtype: {env['weights']}"
+    if env.get("math"):
+        i2i += f", Math: {env['math']}"
     if env.get("vae_tiling"):
         i2i += ", VAE tiling: on"
     # ControlNet：生成台的參考圖，或擴圖／局部重繪用的 union「重繪」（Anima 沒有套用，不寫）
@@ -2063,6 +2390,13 @@ def save_image(img, out_dir: Path, req, seed, mode, model_name, loras,
         except ImportError:
             from core import controlnet_run as CR
         i2i += ", " + CR.params_text(cn_units)
+    # 分區提示詞（core/regions.py）：只有一般生成有套用（有底圖的版本沒有，不記）。方框與提示詞放 coco JSON，
+    # 參數只寫幾個方框（其他工具讀不懂，至少看得出這張用了分區）
+    rgs = [] if (init or req.get("edit_image") or anima) else [
+        {"box": [float(v) for v in r["box"]], "prompt": str(r["prompt"])} for r in (req.get("regions") or []) if r.get("prompt")]
+    if rgs:
+        compose = req.get("regions_compose") if req.get("regions_compose") in ("blend", "apart") else ""
+        i2i += f", Regional prompts: {len(rgs)}" + (f" ({compose})" if compose else "")
 
     # 模型的雜湊（A1111／Forge 寫在 Model 前面）與 CoCo 的版本（A1111 的 Version 寫在最後）
     mh = f"Model hash: {req['model_hash']}, " if req.get("model_hash") else ""
@@ -2108,9 +2442,16 @@ def save_image(img, out_dir: Path, req, seed, mode, model_name, loras,
                                 "prep": u.get("prep", "none"), "scale": float(u.get("scale", 1)), "start": float(u.get("start", 0)),
                                 "end": float(u.get("end", 1)), **({"image": str(u["image"])} if u.get("image") else {}),
                                 **({"resize": u["resize"]} if u.get("resize") else {})} for u in cn_units]
+    if rgs:
+        extra["regions"] = rgs
+        if compose:
+            extra["regions_compose"] = compose
     if hires:
         extra["upscale"] = {"scale": float(hires.get("scale", 2)), "detail": True,
                             "model": Path(hires["model"]).name if hires.get("model") else "Lanczos"}
+    if hfix:
+        extra["hires"] = {"scale": float(hfix.get("scale") or 1), "strength": hstr, "steps": hsteps,
+                          "upscaler": upscaler_label(hfix.get("upscaler"))}
     if faces:
         extra["faces"] = {"model": Path(str(req.get("face_model") or "")).name, "blur": blur,
                           **({"auto": True} if req.get("auto_face") else {}),

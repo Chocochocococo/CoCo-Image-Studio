@@ -748,7 +748,7 @@ def _encode_init(pipe, req, width, height):
     img = P.load_init_image(req["init_image"], width, height)
     vae = pipe.vae
     w = next(vae.parameters())
-    x = torch.from_numpy(np.asarray(img)).to(torch.float32) / 127.5 - 1.0
+    x = torch.from_numpy(np.array(img)).to(torch.float32) / 127.5 - 1.0      # 複製一份：唯讀的陣列 PyTorch 會在紀錄裡警告
     x = x.permute(2, 0, 1)[None].to(device=w.device, dtype=w.dtype)
     with torch.no_grad():
         z = vae.encode(x).latent_dist.mode()
@@ -817,11 +817,23 @@ def kontext_pipe(pipe):
     return k
 
 
+def edit_work(ratio):
+    """用指示修圖只改塗到的地方時畫多大（inpaint.plan_edit）：比例最接近的官方解析度（約 100 萬像素）。
+    官方管線把條件圖縮到 PREFERRED_KONTEXT_RESOLUTIONS 裡比例最接近的那個（同分時照寬、高小的），
+    裁出來的那塊就是這個大小時不會再被縮放，條件圖與畫的這張一格對一格"""
+    from diffusers.pipelines.flux.pipeline_flux_kontext import PREFERRED_KONTEXT_RESOLUTIONS
+    _, w, h = min((abs(ratio - w / h), w, h) for w, h in PREFERRED_KONTEXT_RESOLUTIONS)
+    return w, h
+
+
 def _flat(f):
-    """一張圖 → RGB，透明的地方鋪白（管線轉 RGB 時直接丟掉透明度，底下的顏色常常是黑的或亂的）"""
+    """一張圖（檔案或已經裁好的圖）→ RGB，透明的地方鋪白（管線轉 RGB 時直接丟掉透明度，底下的顏色常常是黑的或亂的）"""
     from PIL import Image
-    im = Image.open(f)
-    im.load()
+    if isinstance(f, Image.Image):
+        im = f
+    else:
+        im = Image.open(f)
+        im.load()
     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
         im = im.convert("RGBA")
         bg = Image.new("RGB", im.size, (255, 255, 255))
@@ -899,16 +911,23 @@ def generate(pipe, req, on_step=None, log=print):
     shift = _shift_now(pipe)
     sig = schedule(arch, shift, w, h, steps)
     extra, restore, run = {}, None, pipe
-    if req.get("edit_image"):
+    if req.get("edit_image") is not None:
         if arch != "kontext":
             raise RuntimeError(i18n.tr("eng.f1.noEdit", model=TITLE[arch]))
         # 修圖：條件圖交給官方的 Kontext 管線；輸出照要的大小（max_area＝寬×高，管線就不會再縮放），
         # σ 照畫的這張的大小算（官方也是）
         cond = edit_images(req)
-        names = [Path(req["edit_image"]).name, *(Path(f).name for f in (req.get("edit_refs") or []))]
+        names = [req.get("_edit_name") or Path(req["edit_image"]).name, *(Path(f).name for f in (req.get("edit_refs") or []))]
         log(i18n.tr("eng.f1.kontext", name=names[0]) + (i18n.tr("eng.f1.kontextRefs", names=i18n.join(names[1:]), w=cond.width, h=cond.height)
                                                     if len(names) > 1 else ""))
         run, extra = kontext_pipe(pipe), {"image": cond, "max_area": w * h}
+        if req.get("_mask") is not None:
+            # 只改塗到的地方（pipeline._inpaint）：裁出來的那塊同時是起點，strength 1 從純雜訊畫，
+            # 每一步把範圍外換回原圖（跟局部重繪同一套；Kontext 管線跟 pipe 共用同一個排程器）
+            latents, sig, steps, restore = _prepare_img2img(pipe, req, generator, w, h, shift, lambda *a: None)
+            extra["latents"] = latents
+            # 有其他參考圖時，接起來的那張照官方縮放到官方解析度，裁出來的那塊就跟畫的這張對不太齊。試過不縮放（_auto_resize=False）
+            # 保持對齊：2026-10-25 同 seed 實測「換成右邊那張圖的向日葵」，不縮放時完全沒改，照官方縮放才換得上（Kontext 只認官方解析度的條件圖）
     elif req.get("init_image"):
         latents, sig, steps, restore = _prepare_img2img(pipe, req, generator, w, h, shift, log)
         extra = {"latents": latents}

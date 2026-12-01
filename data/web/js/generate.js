@@ -9,7 +9,8 @@ import {tokenLabel, wrapSyntax} from "./prompttext.js";
 import {get, post} from "./api.js";
 import {t, translate} from "./i18n.js";
 import {openControlNet, refThumb} from "./cnpanel.js";
-import {$, DIE, REUSE, h, icon, stem} from "./dom.js";
+import {activeRegions, composeOf, openRegions} from "./regionpanel.js";
+import {$, BOOK, DIE, REGIONS, REUSE, h, icon, stem} from "./dom.js";
 import {closePop, openPop, openedPop} from "./pop.js";
 import {on, send} from "./sync.js";
 import {putBack} from "./inflight.js";
@@ -17,7 +18,7 @@ import {info} from "./hint.js";
 import {ChipBox, attachAC} from "./chips.js";
 import {INSTALL, litePopBody} from "./install.js";
 import {ARCH_LABEL, AUTO_ON_OFF, COND_MODES, DYN_SYNTAX, SAMPLER_GROUPS, SCHEDULES, SIZES,
-        VRAM_MODES, loraTags, FLOW_ARCHS, shiftKey} from "./options.js";
+        VRAM_MODES, loraTags, FLOW_ARCHS, HIRES_ARCHS, hiresAlign, shiftKey} from "./options.js";
 
 const G = {
   s: null,          // /api/settings
@@ -236,6 +237,24 @@ function drawSlots() {
 // ── 提示詞編輯區 ─────────────────────────────────
 const chipMode = () => !!G.hooks.ui?.chips;
 
+// 分區提示詞（regionpanel.js）：開著而且有寫提示詞的方框時亮起來、標幾個。放大編輯的視窗蓋在上面（z-index 45 > 40），先收回來
+function rgBtn() {
+  const n = activeRegions(G.s).length;
+  return h("button.mini.tog.rgbtn", {type: "button", id: "rgBtn", "aria-pressed": String(n > 0), "aria-haspopup": "dialog",
+                                     "data-i18n-title": "rg.btn", "data-i18n-aria": "rg.btn",
+                                     on: {click: () => { closeBig(); openRegions(); }}},
+    icon(REGIONS, 13), n ? h("span", {text: String(n)}) : null);
+}
+
+// 分區視窗關掉時更新那顆鈕（方框、開關改過）
+export function drawRgBtn() {
+  const old = $("rgBtn");
+  if (!old || !G.s) return;
+  const neu = rgBtn();
+  old.replaceWith(neu);
+  translate(neu);
+}
+
 function editor() {
   const tab = (key, label) => h("button.tb", {
     type: "button", role: "tab", id: `tab_${key}`, "aria-selected": String(G.tab === key),
@@ -257,7 +276,12 @@ function editor() {
       h("button.mini.tog", {type: "button", id: "presetBtn", "aria-pressed": String(presetOn()), on: {click: togglePreset}},
         t(presetOn() ? "gen.preset" : "gen.presetOff")),
       h("button.mini.tog", {type: "button", id: "chipBtn", "aria-pressed": String(chipMode()), "data-i18n": "gen.chips",
-                            "data-i18n-title": "gen.chipsHint", on: {click: toggleChips}})),
+                            "data-i18n-title": "gen.chipsHint", on: {click: toggleChips}}),
+      // 開啟資源庫的標籤分頁（使用者要求 2026-11-16：以前要先點模型之類的資源格打開資源庫，再換到標籤分頁）。
+      // 放大編輯的視窗蓋在資源庫上面（z-index 45 > 40），先收回來
+      h("button.mini", {type: "button", id: "tagLibBtn", "data-i18n-title": "gen.tagLib", "data-i18n-aria": "gen.tagLib",
+                        on: {click: () => { closeBig(); G.hooks.openAssets?.("tags"); }}}, icon(BOOK, 13)),
+      rgBtn()),
     ta, G.chips.el,
     // 有動態語法時的提醒：以前擠在頂端列被切成「動態語法…」（使用者回報），放到編輯區下面自己一行
     h("p.dyn", {id: "dynHint", "data-i18n": "gen.dynamic", hidden: !DYN_SYNTAX.test(G.s.PROMPT || "")}),
@@ -270,8 +294,14 @@ function editor() {
                                 on: {click: () => wrapSel("cart")}}, "[[ ]]"),
       h("button.mini.wrapbtn", {type: "button", "data-i18n-title": "gen.wrapRand", "data-i18n-aria": "gen.wrapRand",
                                 on: {click: () => wrapSel("rand")}}, "{ }"),
+      // 隨機：從資源庫的標籤分類抽詞（randprompt.js，使用者要求 2026-11-13）
+      h("button.mini", {type: "button", id: "rndBtn", "data-i18n": "gen.random", "data-i18n-title": "gen.randomHint",
+                        on: {click: () => G.hooks.openRandom?.()}}),
       h("button.mini", {type: "button", id: "synBtn", "data-i18n": "gen.syntax", "data-i18n-title": "gen.syntaxHint",
                         on: {click: () => G.hooks.openSyntax?.()}}),
+      // 讀取圖片：圖片內的參數、用打標台的模型分析（readimg.js，使用者 2026-11-30）；把圖拖進生成台也會開
+      h("button.mini", {type: "button", id: "riBtn", "data-i18n": "gen.readImg", "data-i18n-title": "gen.readImgHint",
+                        on: {click: () => G.hooks.openReadImage?.()}}),
       h("button.mini.edbigbtn", {type: "button", id: "bigBtn", "aria-pressed": "false", "data-i18n-title": "gen.bigEdit",
                                  "data-i18n-aria": "gen.bigEdit", on: {click: () => (BIG.el ? closeBig() : openBig())}}, "⤢")));
 }
@@ -658,6 +688,84 @@ function drawAdv() {
   if (v) v.textContent = t(`gen.vram.${G.s.VRAM_MODE || "balanced"}`);
 }
 
+// ── Hires fix（使用者要求 2026-12-01；core/pipeline._hires_fix）────────
+// 參數格最後一整列（位置是使用者選的）：格上寫開沒開、倍數與幅度，點了在小視窗裡設定。
+// SD 1.5 沒有 img2img 的路，這格停用、寫明不支援，版面不跳（其他架構 2026-12-01 擴充）
+const hiresOk = () => HIRES_ARCHS.includes(arch());
+const hiresScale = () => Number(G.s.HIRES_SCALE ?? 1.5) || 1;
+const hiresStrength = () => Number(G.s.HIRES_STRENGTH ?? 0.4) || 0.4;
+// 跟伺服器、生成程式一樣（server/upscalers.hires_size）：寬 × 倍數取整數，再對齊（SDXL 8、其他 16）
+const hiresSize = (w, ht, s, a = 8) => [Math.floor(Math.floor(w * s) / a) * a, Math.floor(Math.floor(ht * s) / a) * a];
+
+// 送出時帶的設定（排程記下當下的）；關著或這個模型不能用時送 false
+function hiresBody() {
+  if (!G.s.HIRES || !hiresOk()) return false;
+  return {scale: hiresScale(), strength: hiresStrength(), steps: Number(G.s.HIRES_STEPS) || 0, upscaler: G.s.HIRES_UPSCALER || ""};
+}
+
+function hiresCell() {
+  const ok = hiresOk();
+  return h("button.cell.w5.adv.hires", {type: "button", id: "btnHires", "aria-haspopup": "dialog", "aria-expanded": "false",
+                                         disabled: !ok, "data-i18n-title": ok ? "gen.hires.hint" : "gen.hires.naHint",
+                                         on: {click: e => openPop("popHires", e.currentTarget, hiresPop)}},
+    h("span.k", {"data-i18n": "gen.hires"}),
+    h("span.v", {}, h("span", {id: "hiresValue"}), h("span.more", {text: "⋯", "aria-hidden": "true"})));
+}
+
+function drawHires() {
+  const v = $("hiresValue");
+  if (!v) return;
+  v.textContent = !hiresOk() ? t("gen.hires.na") : !G.s.HIRES ? t("gen.hires.off")
+    : t("gen.hires.value", {s: hiresScale(), d: hiresStrength().toFixed(2)});
+  $("btnHires")?.toggleAttribute("data-on", !!G.s.HIRES && hiresOk());
+}
+
+function hiresPop() {
+  const row = (label, control, hintKey, extra = null) => {
+    const [btn, hint] = hintKey ? info(hintKey) : [null, null];
+    return h("div.row", {}, h("span.lbl", {}, t(label), btn), control, extra, hint);
+  };
+  const size = h("span.hint.mono", {id: "hiresSize"});
+  const want = G.s.HIRES_UPSCALER || "";
+  const sel = h("select", {id: "f_HIRES_UPSCALER", "data-i18n-aria": "gen.hires.upscaler",
+                           on: {change: e => set("HIRES_UPSCALER", e.target.value)}},
+    h("option", {value: "", "data-i18n": "ref.up.none"}),
+    want ? h("option", {value: want, text: want}) : null);        // 清單還沒回來、或檔案搬走了也看得到選的是哪個
+  sel.value = want;
+  get("/api/refine/upscalers").then(d => {
+    for (const m of d.items || []) if (m.name !== want) sel.append(h("option", {value: m.name, text: m.name}));
+  }).catch(() => {});
+  const upNote = h("span.hint", {"data-i18n": "gen.hires.upNone"});
+  const sync = () => {
+    const s = hiresScale(), w = Number(G.s.WIDTH), ht = Number(G.s.HEIGHT);
+    const [tw, th] = hiresSize(w, ht, s, hiresAlign(arch()));
+    size.textContent = s === 1 ? t("gen.hires.same") : t("gen.hires.size", {w, h: ht, tw, th});
+    sel.disabled = s === 1;
+    upNote.hidden = s !== 1;
+    drawHires();
+  };
+  const sw = h("div.seg", {role: "group", "data-i18n-aria": "gen.hires"}, [false, true].map(v => h("button", {
+    type: "button", "aria-pressed": String(!!G.s.HIRES === v), "data-i18n": v ? "gen.hires.on" : "gen.hires.off",
+    on: {click: e => {
+      set("HIRES", v);
+      e.currentTarget.parentElement.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget)));
+      sync();
+    }}})));
+  const num = (key, o) => {
+    const el = numInput(key, o);
+    el.addEventListener("change", sync);                          // numInput 先存，這裡再更新格上的字與大小
+    return el;
+  };
+  queueMicrotask(sync);
+  return [
+    h("div.hd", {}, h("h3.title", {"data-i18n": "gen.hires"}), sw),
+    h("p.hint", {"data-i18n": "gen.hires.hint"}),
+    row("gen.hires.scale", num("HIRES_SCALE", {min: 1, max: 4, step: 0.05, aria: "gen.hires.scale"}), null, size),
+    row("gen.hires.strength", num("HIRES_STRENGTH", {min: 0.05, max: 1, step: 0.05, aria: "gen.hires.strength"}), "gen.hires.strengthHint"),
+    row("gen.hires.upscaler", sel, null, upNote),
+    row("gen.hires.steps", num("HIRES_STEPS", {min: 0, max: 200, step: 1, aria: "gen.hires.steps"}), "gen.hires.stepsHint")];
+}
+
 function advPop() {
   const row = (label, control, hintKey) => {
     const [btn, hint] = hintKey ? info(hintKey) : [null, null];
@@ -673,7 +781,7 @@ function advPop() {
 
 const SHIFT_HINT = {anima: "gen.shift.hint", zimage: "gen.shift.hintZ", krea2: "gen.shift.hintK", qwen21: "gen.shift.hintQ",
                     klein4: "gen.shift.hintF", klein9: "gen.shift.hintF", flux1: "gen.shift.hintF1", flux1s: "gen.shift.hintF1s",
-                    kontext: "gen.shift.hintF1"};
+                    kontext: "gen.shift.hintF1", moss: "gen.shift.hintM"};
 
 function params() {
   const a = arch();
@@ -695,7 +803,8 @@ function params() {
     h("button.cell.w2.adv", {type: "button", id: "btnAdv", "aria-haspopup": "dialog", "aria-expanded": "false",
                              on: {click: e => openPop("popAdv", e.currentTarget, advPop)}},
       h("span.k", {"data-i18n": "gen.adv"}),
-      h("span.v", {}, h("span", {id: "advValue"}), h("span.more", {text: "⋯", "aria-hidden": "true"}))));
+      h("span.v", {}, h("span", {id: "advValue"}), h("span.more", {text: "⋯", "aria-hidden": "true"}))),
+    hiresCell());
 }
 
 // ── 生成鈕與進度 ─────────────────────────────────
@@ -823,6 +932,9 @@ async function buildBody(over = {}) {
     shift: s[shiftKey(arch())], clip_skip: s.CLIP_SKIP, cond_mode: s.COND_MODE, vram_mode: s.VRAM_MODE,
     low_decode: s.LOW_DECODE, tile_vae: s.TILE_VAE, preset: presetOn(),
     controlnets: (s.CONTROLNETS || []).filter(u => u.src && !u.off),
+    // 分區提示詞（regionpanel.js）：開著才帶、只帶寫了提示詞的方框；精修這些有底圖的伺服器不用
+    regions: activeRegions(s).map(r => ({box: r.box, prompt: r.prompt})), regions_compose: composeOf(s),
+    hires: hiresBody(),
     ...over, prompt,
   };
   // 有動態語法就先展開。張數＝每種組合各生幾張（[[A|B]] 會相乘），跟舊介面的批次生成一樣
@@ -971,7 +1083,9 @@ async function refreshQueuePop(full = false) {
   $("qList").replaceChildren(...(n ? d.items.map((it, i) => h("div.qitem", {"data-status": it.status},
     h("span.qi.mono", {text: String(i + 1)}),
     h("div.qtxt", {},
-      h("b", {text: it.label || "—", title: it.label}),
+      // AI 助理加的（server/mcp.py 的 queue_add）標一個「AI」
+      h("b", {title: it.label}, it.by === "ai" ? h("span.qby", {"data-i18n": "gen.q.byAi", "data-i18n-title": "gen.q.byAiHint"}) : null,
+        it.label || "—"),
       h("span.dim", {text: `${it.model} · ${it.size?.[0] ?? "?"}×${it.size?.[1] ?? "?"} · ${t("gen.q.count", {done: it.done, total: it.total})}`
                      + (it.failed ? ` · ${t("gen.q.failedN", {n: it.failed})}` : "")})),
     h("span.qst", {"data-i18n": QSTATUS[it.status] || QSTATUS.waiting}),
@@ -1099,17 +1213,21 @@ async function poll() {
     G.hooks.progress?.(s, G.s);
     const fresh = G.last !== undefined && s.last && s.last !== G.last;
     G.last = s.last ?? null;
-    // 每出一張就更新圖庫；整批結束再補一次，免得重掃撞在一起漏掉最後一張
-    const scanned = fresh || (was && !s.running) ? newImages() : null;
-    if (was && !s.running) autoCompare(batchRows(s), scanned);
+    // 每出一張：伺服器收到「生成完」就把那張收進圖庫了（server/library.index_new），直接重抓牆。
+    // 使用者回報 2026-11-25：以前每張都叫整個圖庫重新掃描（連同 Eagle），生成完要多等一兩秒圖才出來。
+    // 整批結束再整個掃一次補漏（掃到有變才再重抓）
+    if (fresh) G.hooks.newImages?.();
+    if (was && !s.running) autoCompare(batchRows(s), fullScan());
   } catch { /* 伺服器暫時連不上就下次再試 */ }
   // 生成中、排程在跑（休息倒數、等降溫）時輪詢快一點
   pollTimer = setTimeout(poll, G.state?.running || (qrun().state || "idle") !== "idle" ? 700 : 3000);
 }
 
-async function newImages() {
-  try { await post("/api/reindex", {}); } catch { /* 沒掃到就等下一張 */ }
-  G.hooks.newImages?.();
+async function fullScan() {
+  let d = null;
+  try { d = await post("/api/reindex", {}); } catch { /* 沒掃到就等下一張 */ }
+  if (!d || d.error || d.added || d.updated || d.removed) G.hooks.newImages?.();
+  return d;
 }
 
 // ── 組起來 ─────────────────────────────────────
@@ -1153,9 +1271,9 @@ export function railCard() {
                              h("button.pill", {type: "button", "data-i18n": "gen.unload", "data-i18n-title": "gen.unload.hint",
                                                on: {click: () => { closePop(); unload(); }}})), table, box];
                          })}})),
-    slots(), G.hooks.recipePills?.() ?? null, editor(), params(), goBar(), runBox());
+    slots(), editor(), params(), goBar(), runBox());
   queueMicrotask(() => {
-    drawAspect(); drawTokens(); drawRun(); drawAdv();
+    drawAspect(); drawTokens(); drawRun(); drawAdv(); drawHires();
     if (G.notice) { say(G.notice.text, G.notice.kind); G.notice = null; }
   });
   return el;

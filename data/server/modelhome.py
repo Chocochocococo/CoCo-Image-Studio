@@ -39,7 +39,7 @@ TOOL_KINDS = ("controlnet", "upscaler", "detector", "rembg", "explore", "tagger"
 # 舊版的預設資料夾（根目錄底下）→ 搬到哪一格
 LEGACY = {"loras": "loras", "vae": "vae", "text_encoders": "text_encoders", "embeddings": "embeddings"}
 MODEL_EXT = {".safetensors", ".ckpt", ".pt", ".sft", ".gguf"}
-SPLIT_ARCHS = ("anima", "zimage", "krea2", "qwen21", "klein4", "klein9", "flux1", "flux1s", "kontext")
+SPLIT_ARCHS = ("anima", "zimage", "krea2", "qwen21", "klein4", "klein9", "flux1", "flux1s", "kontext", "moss")
 # 存了模型路徑的狀態檔（搬了檔案要跟著改）
 STATE_FILES = ("settings.json", "recipes.json", "datasets.json", "queue.json", "presets.json", "gallery_ui.json")
 LOG_NAME = "moved.txt"

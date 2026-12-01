@@ -13,9 +13,12 @@
 // 工作檔可以存成 .kra（Krita 打得開），也能從 .kra 開回來接著編輯（server/kra.py）。
 //
 // 圖層：一層一張 canvas（跟底圖一樣大），由下往上疊；每層有名字、顯示／隱藏、不透明度。
-// 新增空白圖層、複製圖層（包括複製底圖）、刪除、上下移、向下合併——改壞了刪掉那層就好。
+// 新增空白圖層、從圖庫加入、複製圖層（包括複製底圖）、刪除、上下移、向下合併——改壞了刪掉那層就好。
 // 整張的動作（裁切、翻轉、旋轉）每層都換成新的 canvas，舊的留著給復原用，不必另外複製像素。
 //
+// 橡皮擦擦的是選取的那層，擦掉的地方是透明的（畫布底下是棋盤格），輸出 PNG、WebP 與 .kra 都留著透明、JPG 鋪白；
+// 下面還有看得到的圖層時擦掉的地方會露出它。
+// 開圖：圖庫的圖，或從電腦開啟、拖進來（先複製一份進圖庫，openfile.js、server/imports.py）。
 // 工作檔（server/edit.py）：改了就自動存（只送換過的圖層），關掉再開同一張圖時問要不要接著做。
 // 輸出：看得到的圖層合併成一張，照設定的尺寸、檔案類型存成新檔；存進圖庫一律保留生成參數，
 // 匯出到別的資料夾可以選要不要保留。
@@ -26,17 +29,21 @@ import {lang, t, translate} from "./i18n.js";
 import {info} from "./hint.js";
 import {confirmDialog} from "./confirm.js";
 import {pickFolder} from "./setup.js";
-import {FIT, clampPan, panBy, pixelPercent, zoomAt} from "./zoom.js";
+import {FIT, clampPan, panBy, pixelPercent, wantsPan, zoomAt} from "./zoom.js";
 import {saveQueue} from "./inflight.js";
-import {HANDLES, RATIOS, alphaBox, cropFromDrag, dabs, edgePixels, gridOf, hitCrop, inPoly, lockSize, moveCrop, nearPoint, quadOf,
-        resizeCrop, roundCrop, sharpen, shiftPts, stamp, turnPts, xfCorners, xfDrag, xfHit, xfMap, adjustMatrix, adjustPixels} from "./editops.js";
+import {HANDLES, RATIOS, alphaBox, cropFromDrag, edgePixels, fitCenter, gridOf, hitCrop, inPoly, lockSize, moveCrop, nearPoint, quadOf,
+        resizeCrop, roundCrop, sharpen, shiftPts, turnPts, xfCorners, xfDrag, xfHit, xfMap, adjustMatrix, adjustPixels} from "./editops.js";
 import {meshSupported, renderMesh} from "./meshgl.js";
 import {FONTS, drawText} from "./textdraw.js";
 import {WM_POS} from "./editops.js";
 import {clearLogo, drawWatermark, loadLogo, logoNow, logoVer, setLogo, wmReady, wmset} from "./watermark.js";
 import {floodSelect, grow, invert, nearFirst, tracePath} from "./maskops.js";
+import {chooseFile, firstFile, hasFiles, importImage, isImage, isKra, readDataUrl} from "./openfile.js";
+import {openPicker} from "./picker.js";
+import {BRUSH, SIZE, dabTo, drawLoupe, flush, loupeCanvas, pressBox, slider, startStroke} from "./brush.js";
 
 const HIST_MAX = 40;
+const MAX_LAYERS = 32;                                // 跟工作檔的上限一樣（server/edit.py），超過就存不了
 const FORMATS = ["png", "jpg", "webp"];
 // 工具：畫的都畫在選中的那層上；一筆一步復原
 const PAINT = ["brush", "eraser", "blur", "sharpen", "clone", "picker"];
@@ -49,9 +56,9 @@ const ADJ = [["bri", -100, 100, ""], ["con", -100, 100, ""], ["sat", -100, 100, 
 const SHAPES = ["rect", "ellipse", "lasso", "poly", "wand"];
 const SEL_MODES = ["new", "add", "sub"];
 const WHITE = [255, 255, 255];
-const SIZE = [1, 500];
-// 筆刷設定（介面偏好 ebrush／efx，下次打開還在）：顏色、大小（底圖的像素）、不透明度、硬度（%）；模糊半徑、銳利強度
-const bset = () => ({color: "#d04848", size: 24, opacity: 100, hard: 80, pSize: true, pOpacity: false, ...(E.ui?.ebrush || {})});
+// 筆刷設定（介面偏好 ebrush／efx，下次打開還在）：顏色、大小（底圖的像素）、不透明度、硬度（%）；模糊半徑、銳利強度。
+// 筆刷本身（畫法、拉桿、筆壓、放大鏡）在 brush.js，精修的手稿也用同一套
+const bset = () => ({...BRUSH, ...(E.ui?.ebrush || {})});
 const fxset = () => ({blur: 6, sharp: 60, ...(E.ui?.efx || {})});
 // 選取的設定（介面偏好 esel）：形狀、魔術棒的容許度／只選相連的／看所有圖層還是這一層、擴張收縮羽化的幅度
 const selset = () => ({shape: "rect", tol: 32, contig: true, sample: "all", amt: 4, ...(E.ui?.esel || {})});
@@ -176,7 +183,10 @@ async function drawEmpty() {
   const list = (await get("/api/edit/projects").catch(() => ({}))).projects || [];
   panel.replaceChildren(
     h("div.rhd", {}, h("h2.title", {id: "edTitle", "data-i18n": "nav.output"})),
-    h("div.rfempty", {}, h("p", {"data-i18n": "ed.empty"}), h("a.pill.primary", {href: "#library", "data-i18n": "ref.pickInLibrary"}),
+    // 選擇圖片：直接跳出選圖的視窗（使用者回報 2026-11-16：以前是跳到圖庫，還要再點圖、按「編輯」）
+    h("div.rfempty", {}, h("p", {"data-i18n": "ed.empty"}),
+      h("button.pill.primary", {type: "button", "data-i18n": "ref.pickInLibrary", on: {click: pickSource}}),
+      h("button.pill", {type: "button", "data-i18n": "pick.fromFile", "data-i18n-title": "pick.fromFileHint", on: {click: () => chooseFile(openFile)}}),
       kraOpenButton("button.pill")));
   stage.replaceChildren(list.length
     ? h("div.edprojects", {},
@@ -437,7 +447,7 @@ function drawStage() {
     E.tool === "text" ? textBar() : null,
     h("div.rfview.edview", {id: "edView", "data-space": E.space ? "" : null}, stage,
       h("div.rfcursor", {id: "edCursor", hidden: true}),
-      h("canvas.edloupe", {id: "edLoupe", width: String(LOUPE_N * LOUPE_Z), height: String(LOUPE_N * LOUPE_Z + LOUPE_BAR), hidden: true}))].filter(Boolean));
+      loupeCanvas("edLoupe"))].filter(Boolean));
   translate(box);
   wireZoom($("edView"), stage);
   wireOverlay(overlay);
@@ -457,17 +467,6 @@ function setBrush(patch, persist = true) {
 function setFx(patch, persist = true) {
   E.ui.efx = {...fxset(), ...patch};
   if (persist) saveUi({efx: E.ui.efx});
-}
-
-// 拉桿：拖的時候只改數字，放開才存
-function slider(lab, min, max, val, unit, set, id) {
-  const n = h("span.mono.rfnum", {text: `${val}${unit}`, id: id ? `${id}Num` : null});
-  return h("label.rfbrush", {},
-    h("span", {"data-i18n": lab}),
-    h("input", {type: "range", min: String(min), max: String(max), step: "1", value: String(val), id, "data-i18n-aria": lab,
-                on: {input: e => { n.textContent = `${e.target.value}${unit}`; set(Number(e.target.value), false); },
-                     change: e => set(Number(e.target.value), true)}}),
-    n);
 }
 
 function paintBar() {
@@ -491,11 +490,7 @@ function paintBar() {
       on: {click: () => { E.ui.eclone = {...cloneset(), sample: k}; saveUi({eclone: E.ui.eclone}); drawStage(); }}}))) : null,
     tl === "blur" ? slider("ed.blurR", 1, 40, f.blur, "px", (v, p) => setFx({blur: v}, p)) : null,
     tl === "sharpen" ? slider("ed.sharpAmt", 1, 100, f.sharp, "%", (v, p) => setFx({sharp: v}, p)) : null,
-    tl !== "picker" ? h("span.rfbrush.edpress", {"data-i18n-title": "ed.pressHint"},
-      h("span", {"data-i18n": "ed.press"}),
-      ...[["pSize", "ed.pSize"], ["pOpacity", "ed.pOpacity"]].map(([k, key]) => h("button.pill", {
-        type: "button", "aria-pressed": String(!!b[k]), "data-i18n": key,
-        on: {click: e => { setBrush({[k]: !bset()[k]}); e.currentTarget.setAttribute("aria-pressed", String(!!bset()[k])); }}}))) : null,
+    tl !== "picker" ? pressBox(bset, setBrush) : null,
     h("span.sp"),
     h("span.dim", {"data-i18n": tl === "picker" ? "ed.pickerHint" : tl === "clone" ? (E.clone.src ? "ed.cloneHint" : "ed.cloneNeedSrc") : "ed.paintHint"}));
 }
@@ -610,82 +605,7 @@ function beginStroke(L, tool = E.tool) {
   const f = fxset(), b = bset();
   const fx = tool === "blur" ? blurred(orig, f.blur) : tool === "sharpen" ? sharpened(orig, f.sharp / 50)
     : tool === "clone" ? cloneSource(orig) : null;
-  const mask = canvasOf(E.w, E.h), md = new ImageData(E.w, E.h);
-  return {tool, orig, nc, fx, mask, md, dirty: null, tmp: canvasOf(E.w, E.h), b, last: null, lastPr: null, carry: 0, before, sel: E.sel,
-          lock: !!L.lock,
-          dyn: {size: !!b.pSize, opacity: !!b.pOpacity}};
-}
-
-// 繪圖筆的壓力 0～1；滑鼠、觸控當作 1
-const pressureOf = e => (e.pointerType === "pen" && e.pressure > 0 ? e.pressure : 1);
-
-function dabTo(st, p, e) {
-  const pr = pressureOf(e), p0 = st.lastPr ?? pr;
-  const radius = q => Math.max(0.5, st.b.size * (st.dyn.size ? Math.max(0.1, q) : 1) / 2);
-  // 模糊、銳利用軟邊，接縫才不明顯
-  const hard = ["brush", "eraser", "clone"].includes(st.tool) ? st.b.hard / 100 : 0.3;
-  const seg = st.last ? dabs(st.last, p, Math.max(1, radius(pr) * 0.3), st.carry) : {pts: [p], carry: 0};
-  const len = st.last ? Math.hypot(p[0] - st.last[0], p[1] - st.last[1]) : 0;
-  for (const q of seg.pts) {
-    // 兩個回報點之間的筆壓照距離內插，粗細、濃淡才是漸變的
-    const qp = len ? p0 + (pr - p0) * Math.hypot(q[0] - st.last[0], q[1] - st.last[1]) / len : pr;
-    const box = stamp(st.md.data, E.w, E.h, q[0], q[1], radius(qp), hard, st.dyn.opacity ? qp : 1);
-    if (box) st.dirty = st.dirty ? [Math.min(st.dirty[0], box[0]), Math.min(st.dirty[1], box[1]),
-                                     Math.max(st.dirty[2], box[2]), Math.max(st.dirty[3], box[3])] : box;
-  }
-  st.carry = seg.carry;
-  st.last = p;
-  st.lastPr = pr;
-}
-
-// 遮罩改到的那塊寫回 canvas，再重新合成一次
-function flush(st) {
-  if (!st.dirty) return;
-  const [x0, y0, x1, y1] = st.dirty, m = st.mask.getContext("2d");
-  m.putImageData(st.md, 0, 0, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
-  if (st.sel) {                                      // 有選取範圍：選取外面的筆觸切掉
-    m.save();
-    m.beginPath();
-    m.rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
-    m.clip();
-    m.globalCompositeOperation = "destination-in";
-    m.drawImage(st.sel, 0, 0);
-    m.restore();
-  }
-  st.dirty = null;
-  recompose(st);
-}
-
-function recompose(st) {
-  const ctx = st.nc.getContext("2d"), t0 = st.tmp.getContext("2d");
-  ctx.globalCompositeOperation = "copy";
-  ctx.globalAlpha = 1;
-  ctx.drawImage(st.orig, 0, 0);
-  ctx.globalCompositeOperation = "source-over";
-  if (st.tool === "eraser") {
-    ctx.globalCompositeOperation = "destination-out";
-    ctx.globalAlpha = st.b.opacity / 100;
-    ctx.drawImage(st.mask, 0, 0);
-  } else {
-    // 塗色：遮罩換成顏色；模糊／銳利：那一份只留遮罩塗到的地方
-    t0.globalCompositeOperation = "copy";
-    if (st.tool === "brush") {
-      t0.drawImage(st.mask, 0, 0);
-      t0.globalCompositeOperation = "source-in";
-      t0.fillStyle = st.b.color;
-      t0.fillRect(0, 0, E.w, E.h);
-    } else {
-      t0.drawImage(st.fx, 0, 0);
-      t0.globalCompositeOperation = "destination-in";
-      t0.drawImage(st.mask, 0, 0);
-    }
-    t0.globalCompositeOperation = "source-over";
-    ctx.globalAlpha = st.tool === "brush" || st.tool === "clone" ? st.b.opacity / 100 : 1;
-    if (st.lock) ctx.globalCompositeOperation = "source-atop";   // 鎖定透明：只改顏色，透明度照原本的
-    ctx.drawImage(st.tmp, 0, 0);
-  }
-  ctx.globalAlpha = 1;
-  ctx.globalCompositeOperation = "source-over";
+  return {...startStroke({orig, out: nc, tool, b, fx, sel: E.sel, lock: !!L.lock}), before};
 }
 
 function endStroke(st) {
@@ -695,11 +615,8 @@ function endStroke(st) {
   changed();
 }
 
-// ── 滴管的放大鏡 ──
-// 用滴管（或筆刷時按住 Alt）時，游標旁邊放大附近 11×11 個像素，中間框起來的那格就是點下去會吸到的顏色。
-// 下面左半是那格的顏色（＋色碼），右半是現在筆刷的顏色，方便比較
-const LOUPE_N = 11, LOUPE_Z = 12, LOUPE_BAR = 24;
-let loupeBuf = null;
+// ── 滴管的放大鏡（畫法在 brush.js）──
+// 用滴管（或筆刷時按住 Alt）時，游標旁邊放大附近的像素，中間框起來的那格就是點下去會吸到的顏色
 
 function hideLoupe() {
   const el = $("edLoupe");
@@ -709,59 +626,14 @@ function hideLoupe() {
 function loupe(e, p) {
   const el = $("edLoupe");
   if (!el) return;
-  const px = Math.floor(p[0]), py = Math.floor(p[1]), r = (LOUPE_N - 1) / 2;
-  if (!(E.tool === "picker" || (e.altKey && PAINT.includes(E.tool) && E.tool !== "clone")) || px < 0 || py < 0 || px >= E.w || py >= E.h) { el.hidden = true; return; }
-  loupeBuf ||= canvasOf(LOUPE_N, LOUPE_N);
-  const sc = loupeBuf.getContext("2d", {willReadFrequently: true});
-  sc.clearRect(0, 0, LOUPE_N, LOUPE_N);
-  for (const L of E.layers) {                        // 跟吸色一樣：看得到的圖層合起來
-    if (!L.visible) continue;
-    sc.globalAlpha = L.opacity;
-    sc.drawImage(L.canvas, px - r, py - r, LOUPE_N, LOUPE_N, 0, 0, LOUPE_N, LOUPE_N);
-  }
-  sc.globalAlpha = 1;
-  const d = sc.getImageData(r, r, 1, 1).data;
-  const S = LOUPE_N * LOUPE_Z, ctx = el.getContext("2d");
-  for (let y = 0; y < S; y += 6) {                    // 透明的地方看得出來：棋盤格
-    for (let x = 0; x < S; x += 6) {
-      ctx.fillStyle = ((x + y) / 6) % 2 ? "#c8c8c8" : "#f0f0f0";
-      ctx.fillRect(x, y, 6, 6);
+  if (!(E.tool === "picker" || (e.altKey && PAINT.includes(E.tool) && E.tool !== "clone"))) { el.hidden = true; return; }
+  drawLoupe(el, e, p, E.w, E.h, (sc, x, y, n) => {
+    for (const L of E.layers) {                        // 跟吸色一樣：看得到的圖層合起來
+      if (!L.visible) continue;
+      sc.globalAlpha = L.opacity;
+      sc.drawImage(L.canvas, x, y, n, n, 0, 0, n, n);
     }
-  }
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(loupeBuf, 0, 0, S, S);
-  ctx.strokeStyle = "rgba(0, 0, 0, .12)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let k = 1; k < LOUPE_N; k++) {
-    ctx.moveTo(k * LOUPE_Z + 0.5, 0); ctx.lineTo(k * LOUPE_Z + 0.5, S);
-    ctx.moveTo(0, k * LOUPE_Z + 0.5); ctx.lineTo(S, k * LOUPE_Z + 0.5);
-  }
-  ctx.stroke();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = "#000";
-  ctx.strokeRect(r * LOUPE_Z - 1, r * LOUPE_Z - 1, LOUPE_Z + 2, LOUPE_Z + 2);
-  ctx.strokeStyle = "#fff";
-  ctx.strokeRect(r * LOUPE_Z + 1, r * LOUPE_Z + 1, LOUPE_Z - 2, LOUPE_Z - 2);
-  // 下面：吸到的顏色（全透明＝吸不到）｜現在的筆刷顏色
-  const hex = d[3] ? `#${[d[0], d[1], d[2]].map(v => v.toString(16).padStart(2, "0")).join("")}` : "";
-  ctx.fillStyle = hex || "#808080";
-  ctx.fillRect(0, S, S / 2, LOUPE_BAR);
-  ctx.fillStyle = bset().color;
-  ctx.fillRect(S / 2, S, S / 2, LOUPE_BAR);
-  const light = d[3] && (0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2]) > 140;
-  ctx.fillStyle = light ? "#000" : "#fff";
-  ctx.font = "11px ui-monospace, monospace";
-  ctx.textBaseline = "middle";
-  ctx.fillText(hex || "—", 6, S + LOUPE_BAR / 2);
-  // 放在游標右下；碰到邊就換到另一邊（藏起來時量不到大小，用畫布的大小算）
-  const box = el.parentElement, br = box.getBoundingClientRect(), z = br.width / box.offsetWidth || 1;
-  const cx = (e.clientX - br.left) / z, cy = (e.clientY - br.top) / z, gap = 20;
-  const lx = cx + gap + S > box.offsetWidth ? cx - gap - S : cx + gap;
-  const ly = cy + gap + (S + LOUPE_BAR) > box.offsetHeight ? cy - gap - (S + LOUPE_BAR) : cy + gap;
-  el.style.left = `${Math.max(0, lx)}px`;
-  el.style.top = `${Math.max(0, ly)}px`;
-  el.hidden = false;
+  }, bset().color);
 }
 
 // 滴管：取看得到的圖層合起來的顏色（跟 Krita 預設一樣），完全透明的地方不取
@@ -914,8 +786,7 @@ function wireZoom(view, stage) {
   }, {passive: false});
   let pan = null;
   view.addEventListener("pointerdown", e => {
-    const viewDrag = e.button === 0 && E.tool === "view";
-    if (!(e.button === 1 || (e.button === 0 && E.space) || viewDrag)) return;
+    if (!wantsPan(e, {space: E.space, viewTool: E.tool === "view"})) return;
     e.preventDefault();
     e.stopPropagation();
     if (E.zoom.k <= 1) return;
@@ -1237,19 +1108,63 @@ async function pasteImage(file, external = false) {
   const own = E.clip && !external && (!bmp || (bmp.width === E.clip.canvas.width && bmp.height === E.clip.canvas.height));
   if (own) { addPasted(E.clip.canvas, E.clip.x, E.clip.y, 1); return; }
   if (!bmp) return;
-  const s = Math.min(1, E.w / bmp.width, E.h / bmp.height);
-  addPasted(bmp, (E.w - bmp.width * s) / 2, (E.h - bmp.height * s) / 2, s);
+  insertLayers([centeredLayer(bmp, t("ed.pasted"))]);
 }
 
 function addPasted(img, x, y, s) {
+  insertLayers([imageLayer(img, x, y, s, t("ed.pasted"))]);
+}
+
+// 一張圖畫成一層（圖層都跟畫布一樣大）
+function imageLayer(img, x, y, s, name) {
   const c = canvasOf(E.w, E.h), ctx = c.getContext("2d");
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(img, Math.round(x), Math.round(y), img.width * s, img.height * s);
-  const L0 = cur(), N = {id: newId(), name: t("ed.pasted"), canvas: c, visible: true, opacity: 1};
+  return {id: newId(), name, canvas: c, visible: true, opacity: 1};
+}
+
+function centeredLayer(img, name) {
+  const p = fitCenter(img.width, img.height, E.w, E.h);
+  return imageLayer(img, p.x, p.y, p.s, name);
+}
+
+// 加在選取的圖層上面，最後一張變成選取的；一整批算一步復原。
+// 位置要在 commit 裡面才找：變形到一半時 commit 會先套用，那層換成新的物件，先記下來的就找不到了（會跑到最底下）
+function insertLayers(list) {
   commit(() => {
-    E.layers.splice(E.layers.indexOf(L0) + 1, 0, N);
-    E.active = N.id;
+    E.layers.splice(E.layers.indexOf(cur()) + 1, 0, ...list);
+    E.active = list[list.length - 1].id;
   });
+}
+
+// 從圖庫加入圖層：可以一次選好幾張，先選的在下面。去背過的圖照樣是透明的（/api/full 給的是原檔）
+function pickLayers() {
+  openPicker({title: t("ed.addPickTitle"), onAdd: addFromLibrary});
+}
+
+async function addFromLibrary(ids) {
+  const src = E.src, room = MAX_LAYERS - E.layers.length;
+  if (room <= 0) { note(t("ed.layersFull", {max: MAX_LAYERS}), "warn"); return; }
+  note(t("ed.adding"));
+  const got = [];
+  for (const id of ids.slice(0, room)) {
+    try {
+      const d = await get(`/api/detail?id=${id}`);
+      if (d.exists) {
+        const bmp = await createImageBitmap(await getBlob(`/api/full?id=${id}&v=${encodeURIComponent(d.mtime)}`));
+        got.push({bmp, name: d.filename.replace(/\.[^.]+$/, "")});
+      }
+    } catch { /* 讀不到的這張不加，最後一起說 */ }
+    if (E.src !== src) { got.forEach(g => g.bmp.close()); return; }   // 讀的時候換了別張：不能加到別張上
+  }
+  const take = got.slice(0, Math.max(0, MAX_LAYERS - E.layers.length));   // 讀的時候也可能多了圖層
+  if (take.length) insertLayers(take.map(g => centeredLayer(g.bmp, g.name)));
+  got.forEach(g => g.bmp.close());
+  const n = take.length, failed = Math.min(ids.length, room) - got.length;
+  if (!n) note(t(failed ? "ed.addNone" : "ed.layersFull", {max: MAX_LAYERS}), failed ? "err" : "warn");
+  else if (failed) note(t("ed.addedFailed", {n, m: failed}), "warn");
+  else if (n < ids.length) note(t("ed.addedFull", {n, max: MAX_LAYERS}), "warn");
+  else note(t("ed.added", {n}));
 }
 
 const imageFile = list => [...(list || [])].find(f => f.type.startsWith("image/"));
@@ -2035,17 +1950,38 @@ async function saveKra() {
   note(d.error ? t("ed.kraErr", {msg: d.error}) : t("ed.kraSaved", {path: d.path}), d.error ? "err" : "ok");
 }
 
-function readDataUrl(file) {
-  return new Promise((res, rej) => {
-    const r = new FileReader();
-    r.onload = () => res(r.result);
-    r.onerror = () => rej(r.error);
-    r.readAsDataURL(file);
-  });
+// 開檔的訊息：打開圖時寫在左欄底下，還沒打開時寫在「開啟 .kra」下面
+const say = (text, kind = "ok") => { if (E.src) note(text, kind); else { const m = $("edEmptyMsg"); if (m) { m.textContent = text; m.dataset.kind = kind; } } };
+
+// ── 從電腦開啟（圖庫外的圖）──
+// 圖先複製一份進圖庫（openfile.js、server/imports.py），再跟圖庫的圖一樣開（換圖前照樣先存好手上這張，load）；
+// .kra 照舊（openKra）。打開之後要換別張：左欄的「更換圖片」（圖庫或電腦都可以）
+async function openFile(file) {
+  if (isKra(file)) { openKra(file); return; }
+  say(t("imp.reading"));
+  const d = await importImage(file);
+  if (d.error) { say(t("imp.err", {msg: d.error}), "err"); return; }
+  say("");
+  openEditor(d.id);
 }
 
+function pickSource() {
+  openPicker({title: t("ed.pickTitle"), have: E.src ? [E.src.id] : [], single: true, onAdd: ids => openEditor(ids[0]), onFile: openFile});
+}
+
+// 還沒打開圖時把圖（或 .kra）拖進來：打開它。打開之後拖進畫布是加成新圖層（上面的 drop）
+document.addEventListener("dragover", e => {
+  if (location.hash === "#output" && !E.src && hasFiles(e) && e.target.closest?.("#edPanel, #edStage")) e.preventDefault();
+});
+document.addEventListener("drop", e => {
+  if (location.hash !== "#output" || E.src || !hasFiles(e) || !e.target.closest?.("#edPanel, #edStage")) return;
+  e.preventDefault();
+  const f = firstFile(e.dataTransfer.files, x => isImage(x) || isKra(x));
+  if (f) openFile(f);
+  else say(t("imp.badType"), "err");
+});
+
 async function openKra(file) {
-  const say = (text, kind = "ok") => { if (E.src) note(text, kind); else { const m = $("edEmptyMsg"); if (m) { m.textContent = text; m.dataset.kind = kind; } } };
   // 手上這張還有沒存的：先存到最新（開回來的 .kra 可能就是這張，之後不能再存舊的蓋過去）；存不了就不開
   if (!await settleBeforeLeaving()) return;
   say(t("ed.kraOpening"));
@@ -2139,7 +2075,9 @@ function drawPanel() {
       h("div.rfsrcinfo", {},
         h("b", {text: E.src.filename, title: E.src.filename}),
         h("span.dim", {text: `${E.w} × ${E.h}`}),
-        h("span.dim.small", {id: "edSaved", role: "status"}))),
+        h("span.dim.small", {id: "edSaved", role: "status"}),
+        h("div.rfsrcact", {},
+          h("button.mini", {type: "button", "data-i18n": "ref.change", "data-i18n-title": "ed.changeHint", on: {click: pickSource}})))),
     h("section.rfsec.edlayers", {},
       h("div.rflab", {}, h("b", {"data-i18n": "ed.layers"}), layBtn),
       layHint,
@@ -2165,6 +2103,7 @@ function drawPanel() {
         opNum),
       h("div.edlbtns", {},
         h("button.mini", {type: "button", "data-i18n": "ed.addLayer", on: {click: () => addLayer(false)}}),
+        h("button.mini", {type: "button", "data-i18n": "ed.addFromLib", "data-i18n-title": "ed.addFromLibHint", on: {click: pickLayers}}),
         h("button.mini", {type: "button", "data-i18n": "ed.dupLayer", "data-i18n-title": "ed.dupLayerHint", on: {click: () => addLayer(true)}}),
         h("button.mini", {type: "button", "data-i18n": "ed.delLayer", disabled: E.layers.length < 2, on: {click: deleteLayer}}),
         h("button.mini", {type: "button", "data-i18n-aria": "ed.up", "data-i18n-title": "ed.up", disabled: E.layers.indexOf(L0) === E.layers.length - 1,
@@ -2190,6 +2129,7 @@ function drawPanel() {
         h("div.seg", {role: "group", "data-i18n-aria": "ed.format"}, FORMATS.map(k => h("button", {
           type: "button", "aria-pressed": String(fmt() === k), text: k.toUpperCase(),
           on: {click: () => { saveUi({eformat: k}); drawPanel(); }}})))),
+      fmt() === "jpg" && hasAlpha() ? h("p.hint.edjpg", {"data-i18n": "ed.jpgAlpha"}) : null,
       fmt() !== "png" ? h("div.edlrow", {},
         h("span.dim", {"data-i18n": "ed.quality"}),
         h("input", {type: "range", min: "50", max: "100", step: "1", value: String(q), "data-i18n-aria": "ed.quality",
@@ -2223,6 +2163,27 @@ function drawPanel() {
   syncSaved();
 }
 
+// 合併起來有沒有透明的地方（選 JPG 時說會鋪白）。會改像素的動作一律換新的 canvas，所以「這張 canvas 整張不透明」
+// 算一次就記在它身上；有一層整張不透明、不透明度 100% 就不用再合併（沒擦過的圖都是這樣）
+const OPAQUE = new WeakMap();
+function opaque(c) {
+  if (!OPAQUE.has(c)) {
+    const d = c.getContext("2d", {willReadFrequently: true}).getImageData(0, 0, c.width, c.height).data;
+    let ok = true;
+    for (let i = 3; i < d.length; i += 4) if (d[i] < 255) { ok = false; break; }
+    OPAQUE.set(c, ok);
+  }
+  return OPAQUE.get(c);
+}
+let alphaMemo = {layers: null, rev: -1, v: false};
+function hasAlpha() {
+  if (alphaMemo.layers !== E.layers || alphaMemo.rev !== E.rev) {
+    const v = !E.layers.some(L => L.visible && L.opacity >= 1 && opaque(L.canvas)) && !opaque(flatten());
+    alphaMemo = {layers: E.layers, rev: E.rev, v};
+  }
+  return alphaMemo.v;
+}
+
 async function doExport() {
   const btn = $("edGo");
   if (!E.src || btn?.disabled) return;
@@ -2233,7 +2194,8 @@ async function doExport() {
     src_id: E.src.id, png: await pngOf(flatten()), format: fmt(), quality: Number(E.ui?.equality) || 92,
     width: out.w, height: out.h, dest: toLibrary() ? "library" : "folder", folder: E.ui?.efolder || "",
     keep_meta: E.ui?.ekeep !== false}).catch(e => ({error: e.message}));
-  E.msg = d.error ? {kind: "err", text: d.error} : {kind: "ok", text: t(toLibrary() ? "ed.savedLibrary" : "ed.exported", {name: d.path.split(/[\\/]/).pop()})};
+  E.msg = d.error ? {kind: "err", text: d.error} : {kind: d.white ? "warn" : "ok",
+    text: t(toLibrary() ? "ed.savedLibrary" : "ed.exported", {name: d.path.split(/[\\/]/).pop()}) + (d.white ? ` ${t("ed.jpgWhite")}` : "")};
   drawPanel();
 }
 

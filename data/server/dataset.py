@@ -20,6 +20,8 @@
   只有按了翻譯（或打開換圖自動翻）才送。用 Google 網頁翻譯的端點（translate-pa.googleapis.com 的 translateHtml，
   金鑰從 Google 翻譯自己的程式碼抓，抓不到用它公開的那把；做法同 CoCo-Translate）。舊打標台用的
   translate_a/single 常常回「超出請求額度」。
+- **搬移／複製到別的資料集**（transfer）：圖、.txt、_tags_only 的備份一起帶，放在目的地最上層，重名加 _1、不蓋掉任何檔；
+  正在用的資料集（打標籤、寫描述、訓練）不給搬走。Eagle 檔案庫裡不收（CoCo 對 Eagle 唯讀）。
 
 設定存在 datasets.json（不進 git）：清理規則與門檻（opts）、每個資料集的觸發詞（trigger）、資料集清單（library）。
 
@@ -38,6 +40,7 @@ import urllib.request
 from pathlib import Path
 
 from . import download, fileops
+from . import eagle as eagle_lib
 
 from i18n import tr
 from .state import C, SET
@@ -782,16 +785,99 @@ def trash(path, targets):
     return {"ok": True, "moved": len(imgs)}
 
 
+def _dest_dir(path):
+    """要放進去的資料集資料夾：完整路徑、不在就建 → (Path, None) 或 (None, 錯誤訊息)。
+    Eagle 的檔案庫裡不收：CoCo 對 Eagle 唯讀，放進去的檔 Eagle 也不認得"""
+    try:
+        root = Path(str(path or "").strip().strip('"')).expanduser()
+        if not root.is_absolute():
+            return None, tr("srv.needFullPath")
+        if eagle_lib.library_of(root):
+            return None, tr("srv.eg.readOnlyDest")
+        root.mkdir(parents=True, exist_ok=True)
+        return root.resolve(), None
+    except OSError as e:
+        return None, tr("srv.mkdirFail", e=e)
+
+
+def _free_target(dest, img, with_backup):
+    """dest 裡這張圖可以用的名字：圖、.txt（同一張圖的 .png、.jpg 共用一個）、要一起帶的 _tags_only 備份都沒人用，
+    重名就加 _1、_2…（跟 fileops.free_name 一樣的取法，多看一個備份）"""
+    p = Path(img)
+    n = 0
+    while True:
+        target = Path(dest) / (p.name if n == 0 else f"{p.stem}_{n}{p.suffix}")
+        if not (target.exists() or caption_path(target).exists() or (with_backup and backup_path(dest, target).exists())):
+            return target
+        n += 1
+
+
+def transfer(path, targets, dest, mode="copy", busy=()):
+    """02 打標選的圖搬移或複製到另一個資料集（使用者要求 2026-11-13）：同名的 .txt 與 _tags_only 的備份一起帶，
+    標籤就跟著圖走。放在目的地資料夾的最上層（子資料夾的圖也是）；重名加 _1。一張圖跟它的檔案是一組，
+    要嘛全部到位、要嘛維持原狀（fileops.transfer），一張失敗不影響其他張。
+    busy：正在用的資料集（打標籤、寫描述、訓練）——搬走它們的圖會讓那邊找不到檔，先不給搬。
+    回傳 {ok, done, failed, errors, dir, moved: {舊路徑: 新路徑}}（moved 給呼叫的人更新圖庫的索引）"""
+    if mode not in ("copy", "move"):
+        return {"error": tr("srv.badAction")}
+    root = root_of(path)
+    if not root:
+        return {"error": tr("srv.noDir")}
+    imgs = [p for p in (inside(root, t) for t in targets or []) if p]
+    if not imgs:
+        return {"error": tr("srv.ds.selNotIn")}
+    out, err = _dest_dir(dest)
+    if err:
+        return {"error": err}
+    if _key(out) == _key(root):
+        return {"error": tr("srv.ds.sameSet")}
+    if mode == "move" and any(_key(b) == _key(root) for b in busy):
+        return {"error": tr("srv.ds.moveBusy")}
+    done = failed = 0
+    errs, moved = [], {}
+    for img in imgs:
+        bak = backup_path(root, img)
+        has_bak = bak.is_file()
+        txt = caption_path(img)
+        # 一張一張挑名字：同一批裡兩張同名時，後面那張挑的時候前一張已經在了，自然會加 _1
+        target = _free_target(out, img, has_bak)
+        pairs = [(img, target)] + ([(txt, caption_path(target))] if txt.is_file() else [])
+        if has_bak:
+            backup_path(out, target).parent.mkdir(exist_ok=True)
+            pairs.append((bak, backup_path(out, target)))
+        try:
+            fileops.transfer(pairs, mode)
+        except Exception as e:
+            failed += 1
+            if len(errs) < 3:
+                errs.append(f"{img.name}: {str(e)[:70]}")
+            continue
+        done += 1
+        if mode == "move":
+            moved[str(img)] = str(target)
+    _remember(out)
+    _remember(root)                  # 剛剛在用的那個留在清單最前面（目的地排第二）
+    return {"ok": True, "done": done, "failed": failed, "errors": errs, "dir": str(out), "moved": moved}
+
+
+def open_folder(path, opener):
+    """01 資料集卡片的「打開資料夾」：只開清單裡的資料集、而且一定是資料夾（os.startfile 給檔案會直接執行它）"""
+    root = root_of(path)
+    if not root:
+        return {"error": tr("srv.noDir")}
+    with _LOCK:
+        listed = _entry(_library(_load()), root) is not None
+    if not listed:
+        return {"error": tr("srv.ds.notListed")}
+    opener(root)
+    return {"ok": True}
+
+
 def from_gallery(ids, path, con):
     """圖庫選的圖複製進資料集資料夾（原圖不動；重名加 _1；同名的 .txt 不帶，標籤之後打）。資料夾不在就建"""
-    try:
-        root = Path(str(path or "")).expanduser()
-        if not root.is_absolute():
-            return {"error": tr("srv.needFullPath")}
-        root.mkdir(parents=True, exist_ok=True)
-        root = root.resolve()
-    except OSError as e:
-        return {"error": tr("srv.mkdirFail", e=e)}
+    root, err = _dest_dir(path)
+    if err:
+        return {"error": err}
     pairs = []
     for i in ids or []:
         r = con.execute("SELECT path FROM images WHERE id = ?", (int(i),)).fetchone()
